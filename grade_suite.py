@@ -7,7 +7,7 @@ Grade Room engine -- applies a .cube LUT to folders of JPEGs. No cropping.
 * The output mirrors the input: same subfolders, same file names.
 * Originals are never touched, and the output folder may not sit inside the
   input (or the other way round would re-feed it).
-* Native size by default. "finish" adds Tether Room's stage-2 look: scale to a
+* Native size by default. "finish" adds Finish Room's stage-2 look: scale to a
   target height (aspect ratio kept -- nothing is trimmed), sharpen, then grade.
 * Every output is stamped in its EXIF Software tag, so a file that has already
   been retouched is recognised and skipped instead of being retouched twice.

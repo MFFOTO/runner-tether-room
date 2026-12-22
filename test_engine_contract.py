@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Tether Room on the real crop engine: does what it relies on exist, and do the two work together?
+"""Finish Room on the real crop engine: does what it relies on exist, and do the two work together?
 
 The engine (runner_suite_core.py) is fetched, not kept in this repo, so it can drift from what
-Tether Room expects. This runs the engine's real per-photo loop with a fake detector and checks
+Finish Room expects. This runs the engine's real per-photo loop with a fake detector and checks
 the points where the two meet: the engine's settings, the Good-crops switch, the engine's EXIF
-copy plus Tether Room's sRGB tag, and that every crop written is announced for delivery.
+copy plus Finish Room's sRGB tag, and that every crop written is announced for delivery.
 No model, GPU or real photos are needed.
 
     python test_engine_contract.py            (RUNNER_CORE_DIR if the engine is elsewhere)
@@ -58,7 +58,7 @@ try:
     engine_ok, why = True, None
 except RuntimeError as exc:
     engine_ok, why = False, str(exc)
-chk("the engine has the settings Tether Room relies on (premium_only, fast_path, edge_truncation_guard)", engine_ok, why)
+chk("the engine has the settings Finish Room relies on (premium_only, fast_path, edge_truncation_guard)", engine_ok, why)
 if not engine_ok:
     print("\nNothing else can be checked until the engine is updated.")
     sys.exit(1)
@@ -145,7 +145,7 @@ chk("keep Good crops off: a Good-class runner is not written at all", f_off == [
 chk("keep Good crops on: it is written to B_Good, and not announced for delivery",
     len(f_on) == 1 and f_on[0].startswith("B_Good") and ann_on == [], (f_on, ann_on))
 
-# the engine's edge guard and fast path are in force through Tether Room
+# the engine's edge guard and fast path are in force through Finish Room
 cut = (1500.0, 0.0, 2400.0, 1600.0)
 _, _, f_cut, _ = run(low, cut)
 chk("a close-up cut off by the frame is not written", f_cut == [], f_cut)

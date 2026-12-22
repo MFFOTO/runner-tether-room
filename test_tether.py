@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Self-test for Tether Room's own code: the metadata step (EXIF + sRGB profile),
+"""Self-test for Finish Room's own code: the metadata step (EXIF + sRGB profile),
 Good-crop handling, cleanup after delivery and the crop settings.
 
 Needs no photos, no GPU and not the crop engine: a small stand-in for
@@ -172,7 +172,7 @@ for keep, want in ((None, True), (False, True), (True, False)):
     f.write_text(_json.dumps({} if keep is None else {"merged": {"keep_good_crops": keep}}))
     loaded = ms.MergedSuite.__new__(ms.MergedSuite)._load_config(f)
     chk(f"settings file with keep_good_crops={keep}: the engine's premium_only is {want}", loaded["quality_scoring"]["premium_only"] is want)
-chk("Tether Room no longer overrides the engine's save rule, guard or fast path",
+chk("Finish Room no longer overrides the engine's save rule, guard or fast path",
     not any(n in ms.MergedSuite.__dict__ for n in ("_should_save_class", "_assess_completeness", "_is_full_frame_runner", "_cut_by_frame",
                                                    "detect_fence", "calculate_quality_score", "get_smart_crop", "_process_detection_results")))
 _saved_cfg = {k: dict(v) for k, v in core.DEFAULT_CONFIG.items()}
@@ -215,6 +215,25 @@ del s._copy_exif_without_orientation
 chk("unreadable crop: not deleted, reported as unreadable",
     s._finish_one((root / 'logic') / "work" / "bad.jpg", out, 90, None) is False and ((root / 'logic') / "work" / "bad.jpg").exists()
     and s._faults[(root / 'logic') / "work" / "bad.jpg"] == "unreadable")
+
+# --- the two stages run at once: finishing in one thread must not switch it on in another
+_seen = {}
+class _Probe(ms.MergedSuite):
+    def _trim_to_aspect(self, crop): return (crop, 0, 0)
+_p = _Probe.__new__(_Probe); _p.cfg = s.cfg; _p._faults = {}
+_base_resize = _Base.resize_final
+def _slow_resize(self, img, enhance_mode="none"):
+    _seen.setdefault("finishing", threading.Event()).set(); _seen["go"].wait(5); return cv2.resize(img, (20, 40))
+_seen["finishing"], _seen["go"] = threading.Event(), threading.Event()
+_Base.resize_final = _slow_resize
+try:
+    _c = mk("two_stages.jpg"); _t = threading.Thread(target=_p._finish_one, args=(_c, out, 90, None)); _t.start()
+    _seen["finishing"].wait(5)
+    _res = []
+    _t1 = threading.Thread(target=lambda: _res.append(_p.resize_final(arr).shape)); _t1.start(); _t1.join(1.0)
+    chk("a crop cut while a batch is being delivered stays native size", _res == [arr.shape], _res)
+finally:
+    _seen["go"].set(); _t.join(5); _Base.resize_final = _base_resize
 
 # --- UI settings: validate, apply, persist
 cfgfile = (root / 'logic') / "settings_merged.json"
@@ -509,12 +528,29 @@ r2 = a2.resume()
 chk("Resume with nothing chosen before: runs, asks again for look and destination", r2["ok"] and not r2["restored"])
 a2.stop(); a2.thread.join(timeout=15)
 
+# 8. crops only: no look, no delivery note; and a look from an earlier run never leaks into the next
+a3, su3, w3, o3 = make_app("app_crop")
+su3._available_luts = lambda: [Path("a.cube")]
+su3._lut_asked = True; su3._lut_name = "old.cube"; su3.look_event.set()
+chk("crop only: starts in folder mode", a3.start(str(w3), once=True, grade=False)["ok"] and a3.pipe.once and a3.state()["grade"] is False)
+chk("...an earlier run's look is not carried over", su3._lut_name is None and not su3._lut_asked and not su3.look_event.is_set())
+r3 = a3.set_delivery("a.cube", str(o3), note_dir=str(o3))
+chk("...a destination is enough: no look is applied and no delivery note is written",
+    r3["ok"] and su3._lut_name is None and su3._lut_asked and a3.pipe.on_batch_done is None, r3)
+a3.thread.join(timeout=20)
+chk("...and it ends by itself", a3.status == "stopped" and a3.pipe.completed and not list(o3.glob("*.txt")))
+chk("a new job can be started from the finished state, this time with a look",
+    a3.start(str(w3), recrop=True)["ok"] and a3.grade and not a3.pipe.once and not su3._lut_asked)
+r3 = a3.set_delivery("a.cube", str(o3), note_dir=str(o3))
+chk("...which is applied, with the delivery note back on", su3._lut_name == "a.cube" and a3.pipe.on_batch_done == a3.note_batch)
+a3.stop(); a3.thread.join(timeout=15)
+
 # ---------------------------------------------------------------- the look: one theme, both pages
 import re                                                         # noqa: E402
 import grade_ui                                                   # noqa: E402
 import theme                                                      # noqa: E402
 
-for name, page in (("Tether Room", ui.PAGE), ("Grade Room", grade_ui.PAGE)):
+for name, page in (("Finish Room", ui.PAGE), ("Grade Room", grade_ui.PAGE)):
     chk(f"{name}: every theme placeholder was filled", "@THEME" not in page)
     chk(f"{name}: has the theme switch and sets the theme before first paint",
         'id="th-btn"' in page and "data-theme" in page.split("</head>")[0])
@@ -547,6 +583,147 @@ for tname, T in (("light", L), ("dark", D)):
                                 ("warning text on panel", "--warn", "--panel", 4.5), ("status dot on panel", "--live", "--panel", 3.0)]:
         c = contrast(T[fg], T[bg])
         chk(f"contrast, {tname}: {label} is at least {need}:1", c >= need, f"{c:.2f}")
+
+# ---------------------------------------------------------------- folder mode: work through, deliver, end
+def folder_run(tag, nphotos, per_crop=1, **kw):
+    """fake_run in folder mode, where every photo yields a Premium crop."""
+    su, _, watch, work = fake_run(tag, nphotos=nphotos, per_photo=0.01, **kw)
+    prem = work / "A_Premium"; prem.mkdir(exist_ok=True)
+    su._available_luts = lambda: [Path("a.cube")]; su.look_event = threading.Event()
+    plain = su.process_image
+    pipe = ms.Pipeline(su, watch, None, work, once=True)
+    def crop(p):
+        plain(p); c = prem / f"{p.stem}_c.jpg"; c.write_bytes(b"x"); pipe._on_premium(c)
+    su.process_image = crop
+    su.batches = []
+    def deliver(take, no, o):
+        d = Path(o) / str(no); d.mkdir(parents=True, exist_ok=True)
+        for c in take: (d / c.name).write_bytes(b"x"); c.unlink()
+        su.batches.append(len(take)); su.last_batch_failed = []; su.last_batch_faults = {}
+        su.last_batch_folder = str(no); su.last_batch_count = len(take); return len(take), 0
+    su.deliver_batch = deliver
+    return su, pipe, watch, work
+
+su, pipe, watch, work = folder_run("once", 25)
+pipe.batch_size = 10
+out = root / "once" / "out"
+t = run_in_thread(pipe)
+wait_for(lambda: pipe.all_cropped.is_set()); time.sleep(1.5)
+chk("folder mode: all cropped but no destination yet -- it waits, nothing is abandoned",
+    t.is_alive() and not pipe.completed and len(pipe.pending) == 25, (t.is_alive(), len(pipe.pending)))
+out.mkdir(); su._lut_asked = True; su.look_event.set(); pipe.set_grading(False); pipe.out = out; pipe.resume_from_disk(); time.sleep(1.2)
+chk("folder mode: grading paused at the end -- still waits", t.is_alive() and not su.batches)
+pipe.set_grading(True); t.join(timeout=15)
+chk("folder mode: ends by itself once delivered, the last short batch without the idle wait",
+    not t.is_alive() and su.batches == [10, 10, 5] and pipe.completed and not pipe.stop_requested.is_set(), su.batches)
+
+su, pipe, *_ = folder_run("once_empty", 0)
+t = run_in_thread(pipe); t.join(timeout=10)
+chk("folder mode: an empty folder just ends", not t.is_alive() and pipe.completed and pipe.crops_done == 0)
+
+su, pipe, watch, work = folder_run("once_settle", 3)
+pipe.stability = 3
+t = run_in_thread(pipe); wait_for(lambda: pipe.all_cropped.is_set())
+chk("folder mode: photos still being checked for stability are not left out", pipe.crops_done == 3, pipe.crops_done)
+pipe.request_stop(); t.join(timeout=10)
+chk("folder mode: Stop while waiting for a destination ends it, not as completed", not t.is_alive() and not pipe.completed)
+
+# stopped before a destination was ever chosen: those crops cannot be resumed, so the photos are cropped again
+su, pipe, watch, work = folder_run("once_settle", 0)
+chk("never delivered: the ledger does not hide the photos from the next run", not pipe._cropped_before)
+
+# stopped after a destination was chosen: the next run offers the undelivered crops before it ends
+su, pipe, watch, work = folder_run("once_left", 4)
+out = root / "once_left" / "out"; out.mkdir()
+su._lut_asked = True; su.look_event.set(); pipe.set_grading(False); pipe.out = out; pipe.resume_from_disk()
+t = run_in_thread(pipe); wait_for(lambda: pipe.all_cropped.is_set()); pipe.request_stop(); t.join(timeout=10)
+su, pipe, watch, work = folder_run("once_left", 0)
+for f in (work / "A_Premium").glob("*.jpg"): os.utime(f, (1_700_000_000,) * 2)
+chk("undelivered crops of an earlier run are noticed", pipe.unresumed == 4 and not pipe.completed, pipe.unresumed)
+t = run_in_thread(pipe); time.sleep(1.8)
+chk("...and the run waits for the operator although every photo is known", t.is_alive() and pipe.crops_done == 0)
+su._lut_asked = True; su.look_event.set(); pipe.out = out; n = pipe.resume_from_disk(); pipe.unresumed = 0; t.join(timeout=15)
+chk("...then delivers them and ends", n == 4 and not t.is_alive() and sum(su.batches) == 4 and pipe.completed, (n, su.batches))
+
+# one folder for folder jobs, numbered folders for live runs -- through the real deliver_batch
+def real_delivery(tag, once, spot, nphotos=5):
+    su, pipe, watch, work = folder_run(tag, nphotos) if once else fake_run(tag, nphotos=0)
+    dest = root / tag / "dest"; dest.mkdir()
+    su.cfg.update(image_quality={"jpeg_quality": 90, "preserve_exif": False}); su.cfg["merged"]["batch_folder_prefix"] = spot
+    su._grade_fn = lambda: None; su.__dict__.pop("deliver_batch", None)
+    prem = work / "A_Premium"; prem.mkdir(exist_ok=True); rows = []
+    def crop(p):
+        c = prem / f"{p.stem}_c.jpg"; Image.fromarray(arr).save(c, "JPEG"); pipe._on_premium(c)
+    su.process_image = crop
+    pipe.batch_size = 2; pipe.on_batch_done = lambda no, folder, n: rows.append((no, folder, n))
+    su._lut_asked = True; su.look_event = threading.Event(); su.look_event.set(); pipe.out = dest
+    if not once:
+        for i in range(nphotos): (watch / f"IMG_{i}.jpg").write_bytes(b"x" * (i + 1))
+    t = run_in_thread(pipe)
+    if not once:
+        wait_for(lambda: pipe.crops_done >= nphotos); pipe.request_stop()
+    t.join(timeout=20)
+    return sorted(str(f.relative_to(dest).parent).replace("\\", "/") for f in dest.rglob("*.jpg")), rows
+where, rows = real_delivery("one_plain", True, "")
+chk("folder job without a spot: every crop straight in the destination, one note row at the end", where == ["."] * 5 and rows == [(None, "dest", 5)], (where, rows))
+where, rows = real_delivery("one_spot", True, "ziel")
+chk("folder job with a spot: one folder with that name, one row", where == ["ziel"] * 5 and rows == [(None, "ziel", 5)], (where, rows))
+where, rows = real_delivery("one_live", False, "ziel")
+chk("live: still numbered folders, a row for each", where == ["ziel1"] * 2 + ["ziel2"] * 2 + ["ziel3"] and [r[1:] for r in rows] == [("ziel1", 2), ("ziel2", 2), ("ziel3", 1)], (where, rows))
+su = ms.MergedSuite.__new__(ms.MergedSuite); su.single_folder = True; su._lut_name = None; su._grade_fn = lambda: None
+su.cfg = {"merged": {}, "image_quality": {}, "performance": {"workers": 1}}
+empty = root / "empty_dest"; empty.mkdir(); (root / "junk.jpg").write_bytes(b"no")
+su.deliver_batch([root / "junk.jpg"], 1, empty)
+chk("a failed batch never removes the destination folder itself", empty.is_dir())
+
+# crops of another run below the folder are not photos
+su, pipe, watch, work = folder_run("once_nested", 2)
+for sub_, marker in (("cam2_crops", "_cropped.log"), ("old", "runner_crop_report.csv")):
+    d = watch / sub_ / "A_Premium"; d.mkdir(parents=True); (d / "IMG_x.jpg").write_bytes(b"x"); (watch / sub_ / marker).write_text("")
+(watch / "cam2").mkdir(); (watch / "cam2" / "IMG_y.jpg").write_bytes(b"x")
+t = run_in_thread(pipe); wait_for(lambda: pipe.all_cropped.is_set()); pipe.request_stop(); t.join(timeout=10)
+chk("crops folders inside the photo folder are skipped, camera subfolders are not",
+    sorted(su.cropped_names) == ["IMG_0000.jpg", "IMG_0001.jpg", "IMG_y.jpg"], su.cropped_names)
+
+# a drive that goes away is not an empty folder
+su, pipe, watch, work = folder_run("once_gone", 0)
+import shutil as _sh                                               # noqa: E402
+_sh.rmtree(watch); t = run_in_thread(pipe); time.sleep(0.8)
+chk("folder mode: a folder that vanished does not count as finished", t.is_alive() and not pipe.completed)
+pipe.request_stop(); t.join(timeout=10)
+
+# ---------------------------------------------------------------- the wider set of settings
+import copy as _copy                                               # noqa: E402
+cfg2 = root / "wide.json"
+cfg2.write_text(json.dumps({"quality_scoring": {"classes": {"good": 60}}, "lut": {"selected": None}}))
+a = ui.App.__new__(ui.App); a.config = str(cfg2); a._tiles = {"x": b"old"}
+a.suite = types.SimpleNamespace(_lut_dense_name="x.cube", cfg={
+    "merged": dict(ms.MERGED_CONFIG_EXTRA["merged"]), "lut": {"strength": 1.0}, "pre_check": {"enabled": True},
+    "image_quality": {"target_height": 4000, "jpeg_quality": 95, "sharpening": "strong"},
+    "quality_scoring": {"classes": {"premium": 73, "good": 60}},
+    "selection_filters": {"premium_min_sharpness": 180, "min_height_ratio": .15, "conf_threshold": .33, "enable_safe_zone": True,
+                          "safe_zone_percent": 5, "hard_reject_fence": True}})
+a.pipe = types.SimpleNamespace(batch_size=100, note=lambda m: None)
+got = a.get_settings()
+chk("every extra setting is reported to the page", set(ui.EXTRA_SETTINGS) <= set(got) and got["lut_strength_pct"] == 100 and got["conf_pct"] == 33,
+    set(ui.EXTRA_SETTINGS) - set(got))
+wide = {"keep_good": False, "premium_min_sharpness": "180", "min_height_pct": "15", "safe_zone_percent": "8", "premium_score": "75",
+        "target_height": "3000", "jpeg_quality": "90", "sharpening": "light", "lut_strength_pct": "70", "batch_size": "50",
+        "conf_pct": "40", "pre_check": False, "reject_fence": False, "recursive": False}
+r = a.set_settings(wide); c = a.suite.cfg; saved = json.loads(cfg2.read_text())
+chk("they reach the engine in its own units", r["ok"] and c["lut"]["strength"] == .7 and c["selection_filters"]["conf_threshold"] == .4
+    and c["image_quality"] == {"target_height": 3000, "jpeg_quality": 90, "sharpening": "light"} and c["pre_check"]["enabled"] is False
+    and c["quality_scoring"]["classes"] == {"premium": 75, "good": 60} and c["selection_filters"]["safe_zone_percent"] == 8, c)
+chk("...and the file, next to what was there", saved["quality_scoring"]["classes"] == {"good": 60, "premium": 75}
+    and saved["lut"] == {"selected": None, "strength": .7} and saved["merged"]["recursive"] is False, saved)
+chk("a new look strength drops the built table and the previews; the batch size applies to the running job",
+    a.suite._lut_dense_name is None and a._tiles == {} and a.pipe.batch_size == 50)
+a.set_settings(dict(wide, safe_zone_percent="0"))
+chk("edge distance 0 switches the check off", c["selection_filters"]["enable_safe_zone"] is False and a.get_settings()["safe_zone_percent"] == 0)
+before = _copy.deepcopy(c)
+for k, v in (("jpeg_quality", "20"), ("target_height", "x"), ("sharpening", "extreme"), ("batch_size", "0"), ("lut_strength_pct", "nan")):
+    r = a.set_settings(dict(wide, premium_min_sharpness="999", **{k: v}))
+    chk(f"rejected as a whole: {k}={v}", not r["ok"] and c == before, r)
 
 # ---------------------------------------------------------------- compare_reports.py
 import compare_reports as cr                                      # noqa: E402

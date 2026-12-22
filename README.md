@@ -1,9 +1,11 @@
-# Tether Room
+# Finish Room
 
-Crop and colour-grade race photos as they arrive from a tethered camera.
+*Version 2, formerly Tether Room. The repository and file names are unchanged.*
 
-Point it at the folder your tethering software writes into. Every photo is
-cropped to its runners as it lands; once 100 Premium crops have accumulated
+Crop and colour-grade race photos, as they arrive from a tethered camera or from
+a folder that is already complete.
+
+Point it at the folder. Every photo is cropped to its runners; once 100 Premium crops have accumulated
 they are finished, retouched with a LUT of your choosing and written to a numbered
 folder, together with a tab-separated delivery note for the uploader.
 
@@ -31,8 +33,8 @@ this repo deliberately does not carry:
 | `luts/*.cube` | [runner-lut-suite](https://github.com/MFFOTO/runner-lut-suite) | the grades are their own project |
 
 Re-run `python fetch_deps.py --update` any time to pick up newer versions of both.
-Tether Room needs a crop engine that has `quality_scoring.premium_only`, `performance.fast_path`,
-`completeness_guard.edge_truncation_guard` and `image_quality.premium_sharpening`. If yours is older, Tether Room says so at start-up and
+Finish Room needs a crop engine that has `quality_scoring.premium_only`, `performance.fast_path`,
+`completeness_guard.edge_truncation_guard` and `image_quality.premium_sharpening`. If yours is older, Finish Room says so at start-up and
 the fix is that same command.
 
 **NVIDIA GPU:** `setup.bat` installs the CUDA build of torch (cu128) by itself and stops with
@@ -47,19 +49,41 @@ by name on first run.
 run.bat
 ```
 
-Opens `http://127.0.0.1:8770/` in your browser. Every *Browse* dialog has a **New
+Opens `http://127.0.0.1:8771/` in your browser. Every *Browse* dialog has a **New
 folder** button, so the output and delivery-note folders (or the folder to watch) can
 be created there instead of in File Explorer. Everything is driven from
 there; nothing is uploaded anywhere and it works with no internet.
 
-1. **Check the Crop settings** (right-hand side), then **choose the folder to
-   watch.** Cropping starts immediately, using those settings:
+1. **Choose how to work:**
+   - *Crop only*: works through a folder and saves the crops at full size (4000 px
+     high by default) and sharpened, with the colours as they are. No look is asked
+     for and no delivery note is written, so the bulk loader does not pick them up.
+   - *Crop + LUT*: works through a folder, applies the look you choose and writes the
+     delivery note.
+   - *Live: crop + LUT*: the same for photos as they land, until you press **Stop**.
+
+   The two folder modes save everything in **one folder**: the destination itself, or
+   a subfolder named after the spot if you enter one. *Crop + LUT* writes one row to
+   the delivery note, at the very end, when the folder is complete. Only *Live* splits
+   its output into numbered folders of 100. The folder modes end by themselves and say
+   *Finished*. If everything is cropped before you have chosen where to
+   save, they wait for you. **New job** then goes back to the start.
+
+   *Include photos in subfolders* applies to both. Crops folders of earlier runs
+   inside the photo folder are recognised and skipped.
+
+   Then **check the Settings** (right-hand side) and **choose the folder.**
+   Cropping starts immediately, using those settings. *Which runners*:
    - *Also keep Good crops*: off by default, meaning only Premium crops are
      saved at all. On, Good crops are also saved (to `B_Good` in the work
      folder) but are still never delivered.
-   - *Premium needs sharpness of at least*: a crop softer than this cannot be
+   - *Distance from the edge*: a runner whose centre is closer than this to the
+     photo's edge is skipped (0 turns the check off).
+   - *Premium score at least*: the overall quality score, 0 to 100, a crop needs to
+     be Premium.
+   - *Sharpness at least*: a crop softer than this cannot be
      Premium (engine default 180; 0 turns the check off).
-   - *Runner at least (% of photo height)*: smaller runners are skipped. The
+   - *Runner height at least (% of photo)*: smaller runners are skipped. The
      engine also never accepts one under 220 px tall.
    - *Skip runners cut off by the photo's edge*: on by default. A runner whose
      box runs into the left or right edge of the photo is cut off by the frame,
@@ -69,14 +93,19 @@ there; nothing is uploaded anywhere and it works with no internet.
      top edge from taking that path. This is the crop engine's own
      `completeness_guard.edge_truncation_guard`, using `completeness_guard.edge_margin_px`
      (6 px). Switch it off to get the old behaviour back.
-   - *Delete each native-size crop once delivered*: on by default.
 
-   All four can be changed while it runs; the next photo uses the new values.
-   They are saved to `settings_merged.json`, so the next start remembers them.
+   *Finished photos*: image height, sharpening, look strength, JPEG quality and
+   photos per folder. *Advanced*: detection confidence, the fence check, skipping
+   dark or soft photos unread, and *Delete each native-size crop once delivered*
+   (on by default).
+
+   All of them can be changed while it runs: press **Apply**. *Which runners* counts
+   from the next photo, *Finished photos* from the next batch, and the subfolder
+   choice from the next start. They are saved to `settings_merged.json`, so the next start remembers them.
 2. **When the first crops appear**, one dialog asks for everything at once:
    where the finished photos go, where the delivery note goes, the spot name,
    order number and description, and the look — previewed on *your* crops, with
-   click-to-enlarge.
+   click-to-enlarge. *No look*, at the end of the list, delivers ungraded.
 3. From then on it runs by itself. **Change look**, **Pause grading**, **Pause
    cropping** and the **crop worker count** are all adjustable mid-run.
    - **Pause cropping** holds stage 1: photos already being cropped finish, the
@@ -102,7 +131,7 @@ there; nothing is uploaded anywhere and it works with no internet.
 
 The page opens in a light theme. The sun/moon button at the top right switches to a
 dark one (a deep blue-grey, not black) and the choice is remembered in that browser.
-Tether Room and Grade Room share one theme (`theme.py`), and photos are always shown
+Finish Room and Grade Room share one theme (`theme.py`), and photos are always shown
 on a dark surround in the full-size viewer because that is how they are judged.
 
 ## Output
@@ -130,7 +159,7 @@ Every delivered JPEG keeps the original photo's EXIF, capture date included,
 and is tagged with the **sRGB IEC61966-2.1** colour profile. Only the
 Orientation tag (the pixels are already rotated) and the thumbnail of the
 uncropped original are dropped, and the pixel dimensions are corrected. The same
-goes for the native-size crops in the work folder. Tether Room does not convert
+goes for the native-size crops in the work folder. Finish Room does not convert
 colours: it assumes the camera shoots sRGB and warns once if a file says
 otherwise.
 
@@ -139,6 +168,16 @@ The first row is a fixed header. The spot name carries the folder number, so a
 row and its folder are the same string.
 
 ## Speed
+
+**Worker processes.** Version 2 spreads the work over several processes (`procs.py`):
+some crop, each with its own copy of the detection model, others resize, sharpen,
+grade and save. Version 1 did everything in one, which left most of a fast CPU idle.
+The files that come out are byte for byte the same. With `"auto"`, a PC with at least
+16 threads, 24 GB of RAM and 6 GB of graphics memory gets 3 + 2 processes, smaller
+ones 2 + 2 or 1 + 1, and a PC without an NVIDIA GPU crops in the main process. If
+memory gets tight, set `processes.crop_processes` to 2. A process that dies is
+replaced and its photo is done again.
+
 
 Cropping a photo means decoding it (a 25 MP JPEG), finding the runners (YOLO), and
 then judging each runner it found: crop, measure sharpness, fence check, score. Most
@@ -217,7 +256,10 @@ which is git-ignored so each machine keeps its own paths. Worth knowing:
 | `merged.premium_batch_timeout_sec` | flush a short folder after this idle time |
 | `merged.note_dir` | where the delivery note goes. Ships as `D:/ProLoad Bulk Loader/Release` (the bulk loader reads it there); `""` puts it with the photos |
 | `merged.recursive` | watch subfolders too — on, for per-card folders |
-| `performance.workers` | crop threads; also adjustable live in the UI |
+| `performance.workers` | photos being cropped at once, over all crop processes; also adjustable live in the UI |
+| `processes.crop_processes` | `"auto"`, or 1–8; 1 crops in the main process |
+| `processes.finish_processes` | `"auto"`, or 1–4 |
+| `processes.finish_threads` | `"auto"`, or the number of crops finished at once; 0 finishes in the main process |
 | `lut.lut_folder` | folder of `.cube` files |
 | `image_quality.enhance_by_class` | **leave at `none`** unless you want FSRCNN upscaling, which costs ~56% more time |
 
@@ -266,7 +308,8 @@ per photo to crop, ~55 ms per crop to grade, ~2.7 Premium crops per photo.
 - The work folder is shared by every run that watches the same folder, so it
   keeps a small record (`_delivery_target.txt`) of where its crops were going.
   Leftover crops are resumed only for that same destination; any others are
-  moved to `_previous_<date>` inside the work folder and never delivered.
+  moved to `_previous_<date>` inside the work folder and never delivered. If a run
+  ended before any destination was chosen, its photos are cropped again next time.
 - **Restarting carries on where it finished.** The work folder keeps
   `_cropped.log`: one line per photo already cropped (its size, modified time and
   path inside the watched folder). A restart, whether after Stop, a crash or a
@@ -286,11 +329,11 @@ per photo to crop, ~55 ms per crop to grade, ~2.7 Premium crops per photo.
 
 A second, much smaller tool in the same repo: it applies a LUT to folders of
 JPEGs and does nothing else. No cropping, no model, no torch. It shares
-`.venv`, `lut.py` and the `luts` folder with Tether Room.
+`.venv`, `lut.py` and the `luts` folder with Finish Room.
 
 Start it with `run_grade.bat` (opens http://127.0.0.1:8771/). The first run
 creates `settings_grade.json` from `settings_grade.example.json`; it is
-git-ignored like the Tether Room settings.
+git-ignored like the Finish Room settings.
 
 1. **Folders.** Choose *Photos to grade* and *Save retouched copies to*. The
    output mirrors the input: same subfolders, same file names. The output may
@@ -370,10 +413,11 @@ Notes:
 - The colour table for a look is built in about half a second and about 270 MB
   (it used to be several seconds and 1.3 GB), and gives exactly the same
   bytes as before.
+- `python test_procs.py` tests the worker processes with real ones (needs the crop engine).
 - `python test_grade.py` is a self-test that needs no photos. `python test_tether.py`
-  does the same for Tether Room's metadata, Good-crop and cleanup handling, and the
+  does the same for Finish Room's metadata, Good-crop and cleanup handling, and the
   crop settings (no GPU or crop engine needed). `python test_engine_contract.py` checks that the
-  fetched crop engine has what Tether Room relies on and that the two work together
+  fetched crop engine has what Finish Room relies on and that the two work together
   through the engine's real per-photo loop (no model or GPU needed). The edge guard, the fast
   path, the EXIF copy and the fallback are tested in the crop engine's own repo.
 

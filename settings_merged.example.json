@@ -1,5 +1,10 @@
 {
   "auto_hardware": true,
+  "processes": {
+    "crop_processes": "auto",
+    "finish_processes": "auto",
+    "finish_threads": "auto"
+  },
   "paths": {
     "output_folder": "",
     "recursive": false

@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Tether Room
+title Finish Room
 
 if not exist ".venv\Scripts\python.exe" (
     echo [ERROR] Not set up yet -- run setup.bat first.

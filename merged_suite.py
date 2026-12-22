@@ -39,6 +39,7 @@ import cv2
 
 import grade_suite as gs            # JPEG metadata helpers (EXIF / ICC segments)
 import lut as lutlib
+import procs
 import srgb
 from runner_suite_core import (
     DEFAULT_CONFIG,
@@ -48,7 +49,13 @@ from runner_suite_core import (
     tqdm,
 )
 
+VERSION = "2.0"
+
 MERGED_CONFIG_EXTRA: Dict[str, Any] = {
+    # Worker processes (procs.py). "auto" picks by hardware; crop_processes 1 crops in
+    # the main process, finish_threads 0 delivers in it (both as version 1 did).
+    # performance.workers stays the total number of photos in work at once.
+    "processes": {"crop_processes": "auto", "finish_processes": "auto", "finish_threads": "auto"},
     "merged": {
         # The two folders the operator picks. Empty means "ask at startup".
         "watch_folder": "",
@@ -101,7 +108,7 @@ def _is_candidate(name: str) -> bool:
 
 
 def check_engine() -> None:
-    """The crop engine is fetched, not vendored, so it can be older than this Tether Room.
+    """The crop engine is fetched, not vendored, so it can be older than this Finish Room.
     It must have the skip-the-fence-check fast path, the edge guard, premium_only and
     the sharpening levels (sharpen_image takes a level)."""
     missing = [name for name, ok in (
@@ -110,14 +117,32 @@ def check_engine() -> None:
         ("completeness_guard.edge_truncation_guard", "edge_truncation_guard" in DEFAULT_CONFIG.get("completeness_guard", {})),
         ("image_quality.premium_sharpening", "premium_sharpening" in DEFAULT_CONFIG.get("image_quality", {}))) if not ok]
     if missing:
-        raise RuntimeError("runner_suite_core.py is older than this Tether Room needs (it lacks "
+        raise RuntimeError("runner_suite_core.py is older than this Finish Room needs (it lacks "
                            + ", ".join(missing) + "). Run:  python fetch_deps.py --update")
 
 
 def apply_crop_policy(cfg: Dict[str, Any]) -> None:
-    """Tether Room's one switch for Good crops, expressed in the engine's own setting:
+    """Finish Room's one switch for Good crops, expressed in the engine's own setting:
     only Premium crops are written unless the operator asked to keep Good ones."""
     cfg["quality_scoring"]["premium_only"] = not bool(cfg["merged"].get("keep_good_crops", False))
+
+
+# Which stage the current thread is working in. Per thread, because both stages run
+# at the same time on one suite: as a plain attribute, every crop cut while a batch
+# was being delivered was also enlarged and sharpened in stage 1, and then again.
+_STAGE = threading.local()
+
+
+class _Lazy:
+    """A value built once, on first use, whichever thread asks first."""
+    def __init__(self, build: Callable[[], Any]):
+        self._build, self._lock, self._value = build, threading.Lock(), None
+
+    def __call__(self) -> Any:
+        with self._lock:
+            if self._value is None:
+                self._value = self._build()
+            return self._value
 
 
 class MergedSuite(HighResRunnerSuite):
@@ -139,19 +164,105 @@ class MergedSuite(HighResRunnerSuite):
         return cfg
 
     # ------------------------------------------------------------------
+    # worker processes (see procs.py). Without them -- not started, or given up on --
+    # the same work is done right here.
+    # ------------------------------------------------------------------
+    crop_pool: Optional[procs.WorkerPool] = None
+    finish_pool: Optional[procs.WorkerPool] = None
+    finish_threads = 8
+
+    def _proc_state(self) -> Tuple[str, Dict[str, Any]]:
+        """What a worker process has to know: compared before every item, sent on change."""
+        for _ in range(20):
+            try:
+                cfg = json.dumps(self.cfg)
+                break
+            except RuntimeError:          # the page is changing a setting at this very moment
+                time.sleep(0.005)
+        else:
+            cfg = json.dumps(self.cfg)
+        return cfg, {"config_path": str(self.config_path),
+                                      "output_folder": str(self.output_folder),
+                                      "rejects_folder": str(self.rejects_folder)}
+
+    def _from_proc(self, msg: tuple) -> None:
+        if msg[0] == "premium" and self.premium_sink:
+            self.premium_sink(Path(msg[1]))
+        elif msg[0] == "warn":
+            self._warn_once(msg[1], msg[2])
+
+    def start_processes(self) -> None:
+        """Start them in the background; the first photo waits until one is ready."""
+        p = self.cfg["processes"]
+        cores = os.cpu_count() or 4
+        n = p.get("crop_processes", "auto")
+        if str(n).strip().lower() == "auto":
+            hw = self._detect_hardware()
+            n = procs.auto_crop_processes(self.device_mode.startswith("cuda"), float(hw["vram_gb"]),
+                                          float(hw["ram_gb"]), cores)
+        n = max(1, min(8, int(n)))
+        k = p.get("finish_threads", "auto")
+        k = min(16, max(4, cores // 2)) if str(k).strip().lower() == "auto" else max(0, min(64, int(k)))
+        if n > 1:
+            self.crop_pool = procs.WorkerPool("crop", n, self._proc_state, self._from_proc)
+        if k:
+            self.finish_threads = k
+            f = p.get("finish_processes", "auto")
+            f = min(2, n) if str(f).strip().lower() == "auto" else max(1, min(4, int(f)))
+            self.finish_pool = procs.WorkerPool("finish", f, self._proc_state, self._from_proc)
+        print(f"[PROCESSES] cropping: {n if n > 1 else 'main process'}, "
+              f"finishing: {f'{f} with {k} threads together' if k else 'main process'}")
+
+    def stop_processes(self) -> None:
+        for pool in (self.crop_pool, self.finish_pool):
+            if pool is not None:
+                pool.close()
+        self.crop_pool = self.finish_pool = None
+
+    def process_image(self, img_path: Path) -> None:
+        if self.crop_pool is not None:
+            try:
+                error, rows, stats = self.crop_pool.call(str(img_path))
+            except procs.Unavailable:
+                pass
+            else:
+                with self.report_lock:
+                    self.report_rows.extend(rows)
+                for key, amount in stats.items():
+                    self._inc(key, amount)
+                if error:
+                    raise RuntimeError(error)
+                return
+        super().process_image(img_path)
+
+    def _finish(self, src: Path, out_folder: Path, quality: int, grade: Optional[Callable],
+                look: Optional[Tuple[str, float]]) -> bool:
+        """_finish_one, in the finish process if there is one."""
+        if self.finish_pool is not None:
+            try:
+                ok, fault = self.finish_pool.call(str(src), str(out_folder), quality, look)
+            except procs.Unavailable:
+                pass
+            else:
+                if fault:
+                    self._faults[src] = fault
+                return ok
+        return self._finish_one(src, out_folder, quality, grade)
+
+    # ------------------------------------------------------------------
     # stage 1 is crop-only: the resize and sharpen belong to stage 2, where
     # they run once per delivered image right before the grade. Keeping them
     # off the per-photo path means arrivals are cropped as fast as possible.
     # ------------------------------------------------------------------
     def resize_final(self, crop: Any, enhance_mode: str = "upscale") -> Any:
-        if not getattr(self, "_finishing", False):
+        if not getattr(_STAGE, "finishing", False):
             # Keep the aspect trim -- it only removes padding, never rescales --
             # so stage 2 receives exactly the framing it would have had.
             return self._trim_to_aspect(crop)[0]
         return super().resize_final(crop, enhance_mode=enhance_mode)
 
     def sharpen_image(self, image: Any, level: Optional[str] = None) -> Any:
-        if not getattr(self, "_finishing", False):
+        if not getattr(_STAGE, "finishing", False):
             return image
         return super().sharpen_image(image, level)
 
@@ -173,7 +284,7 @@ class MergedSuite(HighResRunnerSuite):
     # original photo), stage-2 deliveries (src is the stage-1 crop) and enhanced
     # copies. The engine copies the EXIF (capture date included; it drops the
     # orientation and the stale thumbnail and corrects the dimensions). What is
-    # added here is Tether Room's own: every file is tagged sRGB IEC61966-2.1, and
+    # added here is Finish Room's own: every file is tagged sRGB IEC61966-2.1, and
     # a source that says it is not sRGB is reported once.
     def _copy_exif_without_orientation(self, src: Path, dst: Path, size: Optional[Tuple[int, int]] = None) -> bool:
         """True if the EXIF (when wanted) and the profile are in the file."""
@@ -385,7 +496,13 @@ class MergedSuite(HighResRunnerSuite):
             strength = float(self.cfg["lut"].get("strength", 1.0))
             print(f"[LUT] Building lookup table for {self._lut_name} ...")
             try:
-                self._lut_dense = lutlib.build_dense_lut_bgr(lutlib.parse_cube(path), strength)
+                cube = lutlib.parse_cube(path)              # an unusable file is noticed here
+                build = lambda: lutlib.pack_dense_bgr(lutlib.build_dense_lut_bgr(cube, strength))
+                # The finish process builds its own table (seconds, 64 MB). This one is
+                # then only needed if that process is given up on.
+                self._lut_dense = _Lazy(build)
+                if getattr(self, "finish_pool", None) is None:
+                    self._lut_dense()
                 self._lut_dense_name = self._lut_name
             except Exception as exc:
                 print(f"[WARN] Could not load {self._lut_name} ({exc}); delivering ungraded.")
@@ -394,7 +511,7 @@ class MergedSuite(HighResRunnerSuite):
                 self._lut_name = None
                 return None
         dense = self._lut_dense
-        return lambda img: lutlib.apply_dense_bgr(img, dense)
+        return lambda img: lutlib.apply_packed_bgr(img, dense())
 
     # ------------------------------------------------------------------
     # stage 2: finish + grade + deliver
@@ -408,12 +525,12 @@ class MergedSuite(HighResRunnerSuite):
         if img is None:
             self._faults[src] = "unreadable"
             return False
-        self._finishing = True
+        _STAGE.finishing = True
         try:
             img = super().resize_final(img, enhance_mode="none")
             img = super().sharpen_image(img)
         finally:
-            self._finishing = False
+            _STAGE.finishing = False
         if grade is not None:
             img = grade(img)
         dst = out_folder / src.name
@@ -437,18 +554,27 @@ class MergedSuite(HighResRunnerSuite):
     def deliver_batch(self, crops: List[Path], batch_no: int, out_root: Path) -> Tuple[int, int]:
         prefix = str(self.cfg["merged"].get("batch_folder_prefix", "") or "").strip()
         # No separator: the folder name matches the delivery note row exactly,
-        # so "toby11" names both.
-        out_folder = out_root / (f"{prefix}{batch_no}" if prefix else str(batch_no))
+        # so "toby11" names both. A folder job (single_folder) is one delivery and
+        # goes into one folder: the spot's, or without a spot the destination itself.
+        single = bool(getattr(self, "single_folder", False))
+        out_folder = (out_root / prefix if single else
+                      out_root / (f"{prefix}{batch_no}" if prefix else str(batch_no)))
         # The folder itself is made by _finish_one on the first successful write.
         quality = int(self.cfg["image_quality"].get("jpeg_quality", 95))
         grade = self._grade_fn()
         look = self._lut_name or "ungraded"
+        # Fixed for the whole batch, like grade: a change of look applies from the next one.
+        look_key = ((str(Path(str(self.cfg["lut"]["lut_folder"])) / self._lut_name),
+                     float(self.cfg["lut"].get("strength", 1.0))) if grade is not None and self._lut_name else None)
         print(f"\n[STAGE 2] Batch #{batch_no}: {len(crops)} crop(s) -> {out_folder}  ({look})")
 
         done = failed = 0
         t0 = time.time()
-        workers = max(1, int(self.cfg["performance"].get("workers", 8)))
-        workers = min(workers, 8, len(crops))    # grading is memory-hungry per image
+        if self.finish_pool is not None:
+            workers = min(self.finish_threads, len(crops))
+        else:
+            workers = max(1, int(self.cfg["performance"].get("workers", 8)))
+            workers = min(workers, 8, len(crops))    # grading is memory-hungry per image
         bar = tqdm(total=len(crops), desc=f"Batch {batch_no}") if tqdm is not None else None
 
         failed_paths: List[Path] = []
@@ -456,7 +582,7 @@ class MergedSuite(HighResRunnerSuite):
 
         def one(p: Path) -> bool:
             try:
-                ok = self._finish_one(p, out_folder, quality, grade)
+                ok = self._finish(p, out_folder, quality, grade, look_key)
             except OSError as exc:
                 # Could not create the folder or write into it: the destination
                 # is the suspect, not this crop.
@@ -492,7 +618,7 @@ class MergedSuite(HighResRunnerSuite):
               f"{secs:.1f}s ({secs / max(1, len(crops)) * 1000:.0f} ms/crop)")
         self.last_batch_failed = list(failed_paths)
         self.last_batch_faults = dict(self._faults)
-        if done == 0:
+        if done == 0 and out_folder != out_root:
             # Nothing landed. Do not leave an empty numbered folder behind; it
             # would use up a number and never get a line in the delivery note.
             try:
@@ -506,7 +632,7 @@ class MergedSuite(HighResRunnerSuite):
             self.last_batch_count = len(list(out_folder.glob("*.jpg")))
         except OSError:
             self.last_batch_count = done
-        if self.last_batch_count != done:
+        if self.last_batch_count != done and not single:
             print(f"[WARN] batch #{batch_no}: {done} written but "
                   f"{self.last_batch_count} file(s) in {out_folder.name}")
         return done, failed
@@ -523,8 +649,12 @@ class Pipeline:
     BACKOFF_MAX = 60.0
 
     def __init__(self, suite: MergedSuite, watch: Path, out: Optional[Path], work: Path,
-                 recrop: bool = False):
+                 recrop: bool = False, once: bool = False):
         self.s = suite
+        # once: work through the photos that are in the folder, deliver, and end.
+        # Otherwise the folder is watched until the operator stops.
+        self.once = once
+        suite.single_folder = once       # numbered folders of N are for live runs only
         self.watch = watch
         self.out = out
         self.work = work
@@ -572,7 +702,7 @@ class Pipeline:
         self._report_path: Optional[Path] = None
         self._report_written = 0.0
         self._report_warned = False
-        if recrop:
+        if recrop or self._never_delivered():
             self._reset_ledger()
         else:
             self._load_ledger()
@@ -596,7 +726,18 @@ class Pipeline:
         self.grading_on = threading.Event()
         self.grading_on.set()
         # Called with (batch_no, folder_name, images) once a folder is closed.
-        self.on_batch_done: Optional[Callable[[int, str, int], None]] = None
+        # The number is None for the single folder of a folder job.
+        self.on_batch_done: Optional[Callable[[Optional[int], str, int], None]] = None
+        # Folder mode (once): every photo is cropped, so short batches go out at once.
+        self.all_cropped = threading.Event()
+        self.completed = False                   # folder mode ran to its end (not stopped)
+        self.ended_at: Optional[float] = None
+        self._unsettled = 0                      # photos the last scan saw but did not trust yet
+        self._scan_ok = False
+        self._work_dirs: Dict[Path, bool] = {}
+        # Crops an interrupted run of this folder cut but never delivered. Folder
+        # mode must not end before the operator has had the chance to deliver them.
+        self.unresumed = self._undelivered_on_disk() if once and out is None else 0
         # A destination change is staged here and applied between batches --
         # switching under a running batch splits it across two folders and
         # fails most of its writes.
@@ -642,6 +783,31 @@ class Pipeline:
         except OSError:
             pass
 
+    def _premium_on_disk(self) -> List[Path]:
+        try:
+            return sorted((self.work / self.s._quality_folder_name("premium")).glob("*.jpg"))
+        except OSError:
+            return []
+
+    def _never_delivered(self) -> bool:
+        """Crops are on disk but no destination was ever recorded for them. They
+        will be set aside, not resumed, so their photos have to be cropped again
+        -- which the ledger would prevent."""
+        if not self._ledger_path.exists() or self._read_target() is not None:
+            return False
+        return bool(self._premium_on_disk())
+
+    def _undelivered_on_disk(self) -> int:
+        target = self._read_target()
+        if target is None:
+            return 0
+        crops = self._premium_on_disk()
+        try:
+            have = {f.name for f in Path(target).rglob("*.jpg")} if crops else set()
+        except OSError:
+            have = set()
+        return sum(f.name not in have for f in crops)
+
     def _reset_ledger(self) -> None:
         try:
             self._ledger_path.unlink()
@@ -665,7 +831,19 @@ class Pipeline:
             print(f"[WARN] cannot record cropped photos in {self._ledger_path} ({exc}); "
                   f"a restart will crop them again")
 
+    def _in_work_folder(self, d: Path) -> bool:
+        """Is `d` (below the watched folder) a crops folder from another run? Its
+        files are crops, not photos."""
+        if d == self.watch or self.watch not in d.parents:
+            return False
+        if d not in self._work_dirs:
+            self._work_dirs[d] = (any((d / n).exists() for n in (self._CROP_LEDGER, self._LEDGER, "runner_crop_report.csv"))
+                                  or self._in_work_folder(d.parent))
+        return self._work_dirs[d]
+
     def _scan(self) -> List[Path]:
+        self._unsettled = 0
+        self._scan_ok = self.watch.is_dir()      # a vanished drive lists as empty, not as an error
         it = self.watch.rglob("*") if self.recursive else self.watch.glob("*")
         fresh = []
         # Anything we write ourselves is not an arrival. If the work or
@@ -677,7 +855,7 @@ class Pipeline:
                 if str(p) in self.seen or not p.is_file() or not _is_candidate(p.name):
                     continue
                 try:
-                    if any(o in p.resolve().parents for o in ours):
+                    if self._in_work_folder(p.parent) or any(o in p.resolve().parents for o in ours):
                         continue
                 except OSError:
                     continue
@@ -690,8 +868,10 @@ class Pipeline:
                 if self._stable(p):
                     self.seen.add(str(p))
                     fresh.append(p)
+                else:
+                    self._unsettled += 1
         except OSError:
-            pass
+            self._scan_ok = False
         return fresh
 
     REPORT_EVERY_SEC = 120.0
@@ -853,14 +1033,15 @@ class Pipeline:
                 # hanging for the full join timeout.
                 self._abandon(n)
                 return
-            ready = n >= self.batch_size or (n > 0 and (idle >= self.batch_timeout or stopping))
+            ready = n >= self.batch_size or (n > 0 and (idle >= self.batch_timeout or stopping
+                                                         or self.all_cropped.is_set()))
             if not ready or not self.grading_on.is_set():
                 time.sleep(0.5)
                 continue
             if not self.s._lut_asked or self.out is None:
                 self.s.ask_for_lut()
-                if not self.s._lut_asked:
-                    continue            # shutdown interrupted the wait; re-evaluate above
+                if not self.s._lut_asked or not self.grading_on.is_set():
+                    continue            # shutdown or a pause came during the wait; re-evaluate above
             if self.pending_out is not None:
                 self.out = self.pending_out
                 self.pending_out = None
@@ -934,7 +1115,7 @@ class Pipeline:
             # The folder is complete and closed here: this is the one moment
             # its image count is final, so the delivery note is written now
             # and never touched again.
-            if self.on_batch_done and done:
+            if self.on_batch_done and done and not self.once:      # folder mode: once, at the end
                 try:
                     self.on_batch_done(no,
                                        getattr(self.s, "last_batch_folder", str(no)),
@@ -1036,6 +1217,31 @@ class Pipeline:
             print(f"[RESUME] {len(missing)} crop(s) already cut but not delivered -- queued.")
         return len(missing)
 
+    def _drain(self) -> None:
+        """Folder mode, everything cropped: wait until it is all delivered. This
+        includes waiting for the operator to choose a look and a destination,
+        and works through a pause or a destination that is briefly away."""
+        self.all_cropped.set()
+        self.note("all photos cropped")
+        quiet = 0
+        while not self.stop_requested.is_set():
+            with self.lock:
+                busy = bool(self.pending) or self.grading_now is not None or self.unresumed > 0
+            quiet = 0 if busy else quiet + 1
+            if quiet >= 3:            # not just the moment between taking a batch and starting it
+                if self.on_batch_done and self.delivered:
+                    # One folder, one row, and only now: the uploader acts on any
+                    # row it sees, and until here the folder was still filling.
+                    try:
+                        self.on_batch_done(None, getattr(self.s, "last_batch_folder", ""),
+                                           int(getattr(self.s, "last_batch_count", self.delivered)))
+                    except Exception as exc:
+                        print(f"[WARN] delivery note: {exc}")
+                self.completed = True
+                self.note("folder finished")
+                return
+            time.sleep(0.3)
+
     def request_stop(self) -> None:
         """Operator asked to stop. Cropping ends after the photos already in
         flight; the grader then delivers whatever can go out and leaves."""
@@ -1104,7 +1310,7 @@ class Pipeline:
                 pass
 
         print("\n" + "=" * 72)
-        print("MERGED SUITE -- crop + grade")
+        print(f"FINISH ROOM {VERSION} -- crop + grade")
         print("=" * 72)
         print(f"Monitoring : {self.watch}")
         print(f"Retouched  : {self.out}")
@@ -1113,7 +1319,7 @@ class Pipeline:
         print(f"Workers    : {workers} cropping (changeable while running)")
         print("=" * 72 + "\n")
 
-        self.note(f"watching {self.watch}")
+        self.note(f"{'working through' if self.once else 'watching'} {self.watch}")
         grader = threading.Thread(target=self._grader, name="grader", daemon=True)
         grader.start()
         t0 = time.time()
@@ -1151,6 +1357,10 @@ class Pipeline:
                 elif self.stop_idle and time.time() - self.last_arrival > self.stop_idle:
                     print(f"\n[STAGE 1] Nothing new for {self.stop_idle:.0f}s -- finishing up.")
                     break
+                elif self.once and self._scan_ok and not self._unsettled:
+                    print("\n[STAGE 1] Every photo in the folder is cropped.")
+                    self._drain()
+                    break
                 else:
                     time.sleep(self.poll)
         except KeyboardInterrupt:
@@ -1160,10 +1370,11 @@ class Pipeline:
             self.stop.set()
             grader.join(timeout=1800)
             report = self.write_crop_report()
+            self.ended_at = time.time()
             self.finished.set()
             secs = time.time() - t0
             print("\n" + "=" * 72)
-            print("MERGED SUITE STOPPED")
+            print("FINISH ROOM STOPPED")
             print("=" * 72)
             print(f"photos cropped   : {self.crops_done}")
             print(f"crops delivered  : {self.delivered}")
@@ -1206,7 +1417,11 @@ def main() -> None:
     interactive = not args.no_ask and sys.stdin is not None and sys.stdin.isatty()
     watch, out, work = suite.resolve_folders(args.watch, args.out, interactive)
     suite.init_lut()
-    Pipeline(suite, watch, out, work, recrop=args.recrop).run()
+    suite.start_processes()
+    try:
+        Pipeline(suite, watch, out, work, recrop=args.recrop).run()
+    finally:
+        suite.stop_processes()
 
 
 if __name__ == "__main__":

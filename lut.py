@@ -18,6 +18,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import cv2
 import numpy as np
 
 
@@ -147,10 +151,17 @@ def build_dense_lut(lut: Dict[str, Any], strength: float = 1.0) -> np.ndarray:
     """Pre-expand a LUT into a dense 256x256x256x3 uint8 table indexed
     [r,g,b] -> RGB (one-time ~50MB / a few seconds). Applying it to an image is
     then a single array gather, far faster than interpolating every pixel."""
-    r = np.arange(256, dtype=np.uint8)
-    R, G, B = np.meshgrid(r, r, r, indexing="ij")
-    grid = np.stack([R, G, B], axis=-1).reshape(-1, 3)
-    return apply_lut(grid, lut, strength).reshape(256, 256, 256, 3)
+    out = np.empty((256, 256, 256, 3), np.uint8)
+    v = np.arange(256, dtype=np.uint8)
+
+    def one_red(r: int) -> None:             # one red value at a time, so the threads share the work
+        grid = np.empty((256, 256, 3), np.uint8)
+        grid[..., 0], grid[..., 1], grid[..., 2] = r, v[:, None], v[None, :]
+        out[r] = apply_lut(grid, lut, strength)
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(one_red, range(256)))
+    return out
 
 
 def apply_dense(img_uint8: np.ndarray, dense: np.ndarray) -> np.ndarray:
@@ -171,3 +182,35 @@ def build_dense_lut_bgr(lut: Dict[str, Any], strength: float = 1.0) -> np.ndarra
 def apply_dense_bgr(img_bgr: np.ndarray, dense_bgr: np.ndarray) -> np.ndarray:
     """Apply a build_dense_lut_bgr() table to a cv2 BGR uint8 image."""
     return dense_bgr[img_bgr[..., 0], img_bgr[..., 1], img_bgr[..., 2]]
+
+
+def pack_dense_bgr(dense_bgr: np.ndarray) -> np.ndarray:
+    """A build_dense_lut_bgr() table as one 32-bit entry per colour, for apply_packed_bgr()."""
+    t = np.zeros((256, 256, 256, 4), np.uint8)
+    t[..., :3] = dense_bgr.transpose(2, 1, 0, 3)           # index order r, g, b
+    return t.view(np.uint32).ravel()
+
+
+_buffers = threading.local()
+
+
+def apply_packed_bgr(img_bgr: np.ndarray, packed: np.ndarray) -> np.ndarray:
+    """The same result as apply_dense_bgr(), several times faster. Works in place:
+    the image passed in is the image returned.
+
+    One lookup per pixel instead of three index arrays, 64 rows at a time so it stays
+    in the cache, in buffers each thread keeps: with many threads, allocating big
+    arrays costs more time than the lookup."""
+    rows, w = 64, img_bgr.shape[1]
+    b = _buffers
+    if getattr(b, "w", None) != w:
+        b.px, b.idx = np.empty((rows, w, 4), np.uint8), np.empty((rows, w), np.intp)
+        b.found, b.w = np.empty((rows, w), np.uint32), w
+    for y in range(0, img_bgr.shape[0], rows):
+        part = img_bgr[y:y + rows]
+        h = part.shape[0]
+        cv2.cvtColor(part, cv2.COLOR_BGR2BGRA, dst=b.px[:h])
+        np.bitwise_and(b.px[:h].view(np.uint32)[..., 0], 0xFFFFFF, out=b.idx[:h], casting="unsafe")   # 0x00RRGGBB
+        np.take(packed, b.idx[:h], out=b.found[:h], mode="clip")
+        img_bgr[y:y + rows] = cv2.cvtColor(b.found[:h].view(np.uint8).reshape(h, w, 4), cv2.COLOR_BGRA2BGR)
+    return img_bgr

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""One look for Tether Room and Grade Room.
+"""One look for Finish Room and Grade Room.
 
 Both pages are single HTML strings that style themselves with the same colour
 variables. This module owns those variables for a light theme (the default) and

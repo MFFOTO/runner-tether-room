@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions
 cd /d "%~dp0"
-title Tether Room - setup
+title Finish Room - setup
 
 echo ==========================================================
-echo   Tether Room - setup
+echo   Finish Room - setup
 echo ==========================================================
 echo.
 

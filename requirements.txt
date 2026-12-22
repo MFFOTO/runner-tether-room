@@ -1,4 +1,4 @@
-# Tether Room -- crop + grade pipeline for tethered race photography.
+# Finish Room -- crop + grade pipeline for tethered race photography.
 #
 # The crop engine (runner_suite_core.py) and the LUTs are fetched by
 # fetch_deps.py rather than pinned here; see the README.

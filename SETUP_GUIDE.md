@@ -1,6 +1,6 @@
-# Tether Room – Setup Guide
+# Finish Room – Setup Guide
 
-Get Tether Room running on a new Windows PC. Takes about 10 minutes.
+Get Finish Room running on a new Windows PC. Takes about 10 minutes.
 
 ## 1. Prerequisites (install once)
 
@@ -64,7 +64,7 @@ This file is personal to each machine and is not overwritten by `git pull`.
 run.bat
 ```
 
-The browser opens `http://127.0.0.1:8770/`. Choose the folder your tethering software writes into – cropping starts right away.
+The browser opens `http://127.0.0.1:8771/`. Choose the folder your tethering software writes into – cropping starts right away.
 
 On the **first run**, the YOLO model (`yolov8m-pose.pt`, ~50 MB) is downloaded automatically, so internet is needed once.
 

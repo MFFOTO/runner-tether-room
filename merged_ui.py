@@ -35,9 +35,9 @@ import numpy as np
 
 import lut as lutlib
 import theme
-from merged_suite import MergedSuite, Pipeline, apply_crop_policy
+from merged_suite import VERSION, MergedSuite, Pipeline, apply_crop_policy
 
-PORT = 8770
+PORT = 8771                       # version 1 uses 8770, so both can be open
 THUMB_H = 460
 BIG_H = 1500
 RAIL_H = 66
@@ -50,8 +50,39 @@ BOGUS_SPOT = "bogus"
 BOGUS_IMAGES = "999999"
 
 
+# The settings the page can change besides the original five, which set_settings
+# checks by hand: name -> (path in the settings file, kind, low, high, scale, label).
+# "scale" is what the page's number is divided by before it is stored.
+EXTRA_SETTINGS: Dict[str, tuple] = {
+    "safe_zone_percent": (("selection_filters", "safe_zone_percent"), float, 0, 40, 1, "distance from the photo's edge"),
+    "premium_score": (("quality_scoring", "classes", "premium"), float, 40, 100, 1, "Premium score"),
+    "target_height": (("image_quality", "target_height"), int, 1000, 8000, 1, "image height"),
+    "jpeg_quality": (("image_quality", "jpeg_quality"), int, 60, 100, 1, "JPEG quality"),
+    "sharpening": (("image_quality", "sharpening"), ("none", "light", "medium", "strong"), None, None, 1, "sharpening"),
+    "lut_strength_pct": (("lut", "strength"), float, 0, 100, 100, "look strength"),
+    "batch_size": (("merged", "premium_batch_size"), int, 1, 5000, 1, "crops per folder"),
+    "conf_pct": (("selection_filters", "conf_threshold"), float, 5, 95, 100, "detection confidence"),
+    "pre_check": (("pre_check", "enabled"), bool, None, None, 1, "pre-check"),
+    "reject_fence": (("selection_filters", "hard_reject_fence"), bool, None, None, 1, "fence check"),
+    "recursive": (("merged", "recursive"), bool, None, None, 1, "subfolders"),
+}
+
+
+def _merge_into(base: Dict[str, Any], new: Dict[str, Any]) -> Dict[str, Any]:
+    """Deep-merge `new` into `base` in place: the engine holds on to its dicts."""
+    for k, v in new.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge_into(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
 class App:
     """Everything the UI needs, and the only thing that touches the pipeline."""
+
+    once = False                     # this run: work through a folder (True) or watch it
+    grade = True                     # False: crops only -- no look, no delivery note
 
     def __init__(self, config: str):
         self.config = config
@@ -82,6 +113,7 @@ class App:
         try:
             self.suite = MergedSuite(self.config)
             self.suite.init_lut()
+            self.suite.start_processes()
             configured = str(self.suite.cfg["merged"].get("note_dir", "") or "").strip()
             if configured:
                 self.note_dir = configured
@@ -146,7 +178,8 @@ class App:
         return {"ok": True, "path": str(target), "existed": existed}
 
     # ---------------- run control ----------------
-    def start(self, watch: str, recrop: bool = False) -> Dict[str, Any]:
+    def start(self, watch: str, recrop: bool = False, once: bool = False,
+              grade: bool = True) -> Dict[str, Any]:
         """Only the watched folder is needed to begin. Where the finished
         photos go is asked for later, when there are crops to look at."""
         if self.status == "running":
@@ -162,7 +195,19 @@ class App:
         self.watch, self.out = str(w), ""
         self.suite.cfg["merged"]["stop_when_idle_sec"] = 0     # UI runs until stopped
         self.suite.ui_mode = True          # never prompt on stdin; wait for the page
-        self.pipe = Pipeline(self.suite, w, None, work, recrop=recrop)
+        self.once, self.grade = bool(once), bool(grade)
+        self.error = ""
+        self.reset_samples()               # previews must not show an earlier folder's crops
+        if self.suite.cfg.get("lut", {}).get("enabled", True) and self.suite._available_luts():
+            # Every run chooses its look anew. Left over from an earlier run, the old
+            # one could be applied to the first batch before the new one is set.
+            self.suite._lut_asked = False
+            self.suite.look_event.clear()
+        if not self.grade:
+            self.suite._lut_name = None
+        self.pipe = Pipeline(self.suite, w, None, work, recrop=recrop, once=self.once)
+        if self.pipe.unresumed:            # offer the folder those crops were meant for
+            self.last_out = self.pipe._read_target() or self.last_out
         self.started_at = time.time()
         self.status = "running"
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -202,7 +247,7 @@ class App:
                 old_thread.join()          # run() delivers what it can, then returns
             self.error = ""
             self.reset_samples()           # previews must not show the old folder's crops
-            res = self.start(watch)
+            res = self.start(watch, once=self.once, grade=self.grade)
             if res.get("ok"):
                 if self.pipe:
                     self.pipe.note(f"switched to {watch}")
@@ -249,13 +294,14 @@ class App:
             return {"ok": False, "error": "the monitored folder is gone"}
         out, look, job = self.last_out, (self.suite._lut_name if self.suite else None), dict(self.job)
         note_dir, note_name = self.note_dir, self.note_name
+        asked = bool(self.suite._lut_asked) if self.suite else False
         self.error = ""
-        res = self.start(self.watch)
+        res = self.start(self.watch, once=self.once, grade=self.grade)
         if not res.get("ok"):
             return res
         restored = False
-        if out and look:
-            r = self.set_delivery(look, out, "", job.get("spot", ""), job.get("order", ""),
+        if out and asked:
+            r = self.set_delivery(look or "__none__", out, "", job.get("spot", ""), job.get("order", ""),
                                   job.get("desc", ""), note_dir, note_name)
             restored = bool(r.get("ok"))
         if self.pipe:
@@ -266,13 +312,15 @@ class App:
     def state(self) -> Dict[str, Any]:
         s: Dict[str, Any] = {
             "status": self.status, "error": self.error, "switching": self._switching,
-            "last_out": self.last_out,
+            "last_out": self.last_out, "grade": self.grade,
             "watch": self.watch, "out": self.out,
             "luts": [p.name for p in (self.suite._available_luts() if self.suite else [])],
             "look": (self.suite._lut_name if self.suite else None),
             "asked": bool(self.suite._lut_asked) if self.suite else False,
             "batch_size": int(self.suite.cfg["merged"]["premium_batch_size"]) if self.suite else 100,
             "workers": int(self.suite.cfg["performance"].get("workers", 0)) if self.suite else 0,
+            "crop_processes": (self.suite.crop_pool.ready_count
+                               if self.suite and getattr(self.suite, "crop_pool", None) else 0),
             "stopping": False, "cropping_on": True, "in_flight": 0, "known_skipped": 0,
             "avg_photo_ms": 0, "skipped_early": 0,
         }
@@ -289,7 +337,8 @@ class App:
                 "delivered": p.delivered, "batches": p.batches_done,
                 "failed": len(p.quarantined),
                 "seen": len(p.seen),
-                "elapsed": time.time() - self.started_at,
+                "elapsed": (p.ended_at or time.time()) - self.started_at,
+                "once": p.once, "completed": p.completed, "all_cropped": p.all_cropped.is_set(),
                 "grading": bool(getattr(p, "grading_now", None)),
                 "workers": int(getattr(p, "active_workers", 0)),
                 "grading_on": bool(getattr(p, "grading_on").is_set()) if hasattr(p, "grading_on") else True,
@@ -312,8 +361,8 @@ class App:
         s["has_crops"] = bool(p and p._queued)
         # The one prompt: raised as soon as there are crops to judge a look on
         # and the destination is still unknown.
-        s["needs_setup"] = bool(s["has_crops"] and self.status == "running"
-                                and (not s["out"] or not s["look"]))
+        s["needs_setup"] = bool((s["has_crops"] or (p and p.unresumed)) and self.status == "running"
+                                and (not s["out"] or not s["asked"]))
         s["prefix"] = str(self.suite.cfg["merged"].get("batch_folder_prefix", "")) if self.suite else ""
         s["job"] = dict(self.job)
         mp = self.manifest_path()
@@ -461,7 +510,7 @@ class App:
         return {"ok": ok, "samples": list(self._sample_names)}
 
     # ---------------- delivery note ----------------
-    def note_batch(self, batch_no: int, folder: str, images: int) -> None:
+    def note_batch(self, batch_no: Optional[int], folder: str, images: int) -> None:
         """Append one line for a finished folder. Called once per folder, at
         the moment it closes, so the count is final when written -- the
         uploader can act on any line it sees."""
@@ -470,7 +519,10 @@ class App:
         # The spot name carries the row number -- "test" becomes test1, test2,
         # ... -- and it matches the folder number, so a line identifies its
         # folder without needing a separate field.
-        spot = f'{self.job["spot"]}{batch_no}' if self.job["spot"] else str(batch_no)
+        if batch_no is None:                  # a folder job: one folder, one row
+            spot = folder
+        else:
+            spot = f'{self.job["spot"]}{batch_no}' if self.job["spot"] else str(batch_no)
         line = "\t".join([spot, self.job["order"],
                            str(images), self.job["desc"]])
         path = self.manifest_path()
@@ -518,7 +570,18 @@ class App:
             return {}
         cfg = self.suite.cfg
         sf, m = cfg["selection_filters"], cfg["merged"]
+        extra: Dict[str, Any] = {}
+        for name, (path, kind, _lo, _hi, scale, _label) in EXTRA_SETTINGS.items():
+            node: Any = cfg
+            for key in path:
+                node = node.get(key) if isinstance(node, dict) else None
+            if node is not None:
+                extra[name] = (bool(node) if kind is bool else str(node) if isinstance(kind, tuple)
+                               else round(float(node) * scale, 1))
+        if not sf.get("enable_safe_zone", True):
+            extra["safe_zone_percent"] = 0
         return {
+            **extra,
             "keep_good": bool(m.get("keep_good_crops", False)),
             "delete_after": bool(m.get("delete_crops_after_delivery", True)),
             "skip_cut_off": bool(cfg.get("completeness_guard", {}).get("edge_truncation_guard", True)),
@@ -541,21 +604,52 @@ class App:
             return {"ok": False, "error": "Premium sharpness must be between 0 (off) and 5000"}
         if not 1 <= height_pct <= 90:
             return {"ok": False, "error": "minimum runner height must be between 1 and 90 % of the photo"}
+        extra: Dict[str, Any] = {}             # checked completely before anything is applied
+        for name, (path, kind, lo, hi, scale, label) in EXTRA_SETTINGS.items():
+            if name not in b:
+                continue
+            v = b[name]
+            if kind is bool:
+                v = bool(v)
+            elif isinstance(kind, tuple):
+                if v not in kind:
+                    return {"ok": False, "error": f"{label} must be one of: {', '.join(kind)}"}
+            else:
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    return {"ok": False, "error": f"{label} is not a number"}
+                if not lo <= v <= hi:
+                    return {"ok": False, "error": f"{label} must be between {lo} and {hi}"}
+                v = int(round(v)) if kind is int else round(v / scale, 4)
+            node = extra
+            for key in path[:-1]:
+                node = node.setdefault(key, {})
+            node[path[-1]] = v
+        if "safe_zone_percent" in b:
+            extra["selection_filters"]["enable_safe_zone"] = extra["selection_filters"]["safe_zone_percent"] > 0
         keep_good, delete_after = bool(b.get("keep_good")), bool(b.get("delete_after"))
         skip_cut_off = bool(b.get("skip_cut_off", True))
         cfg = self.suite.cfg
+        strength_was = cfg.get("lut", {}).get("strength")
+        _merge_into(cfg, extra)
+        if cfg.get("lut", {}).get("strength") != strength_was:
+            self.suite._lut_dense_name = None      # rebuilt for the next batch
+            self._tiles = {}                       # previews showed the old strength
+        if self.pipe and "premium_batch_size" in extra.get("merged", {}):
+            self.pipe.batch_size = extra["merged"]["premium_batch_size"]
         cfg.setdefault("completeness_guard", {})["edge_truncation_guard"] = skip_cut_off
         cfg["selection_filters"]["premium_min_sharpness"] = sharp
         cfg["selection_filters"]["min_height_ratio"] = round(height_pct / 100.0, 4)
         cfg["merged"]["keep_good_crops"] = keep_good
         apply_crop_policy(cfg)                 # the engine's premium_only follows the switch
         cfg["merged"]["delete_crops_after_delivery"] = delete_after
-        saved = self._persist({
+        saved = self._persist(_merge_into(extra, {
             "selection_filters": {"premium_min_sharpness": sharp,
                                   "min_height_ratio": round(height_pct / 100.0, 4)},
             "merged": {"keep_good_crops": keep_good, "delete_crops_after_delivery": delete_after},
             "completeness_guard": {"edge_truncation_guard": skip_cut_off},
-        })
+        }))
         if self.pipe:
             self.pipe.note(
                 f"crop settings: Premium sharpness >= {sharp:g}, runner >= {height_pct:g}% of height, "
@@ -569,8 +663,7 @@ class App:
         path = Path(self.config)
         try:
             data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-            for section, values in updates.items():
-                data.setdefault(section, {}).update(values)
+            _merge_into(data, updates)
             tmp = path.with_name(path.name + ".part")
             tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
             tmp.replace(path)
@@ -610,7 +703,7 @@ class App:
         clean = "".join(c for c in (spot or "").strip() if c not in '\\/:*?"<>|')
         was = str(self.suite.cfg["merged"].get("batch_folder_prefix", ""))
         self.suite.cfg["merged"]["batch_folder_prefix"] = clean
-        if clean != was and self.pipe is not None:
+        if clean != was and self.pipe is not None and not self.pipe.once:
             nxt = self.pipe.batch_no
             label = f"{clean}{nxt}" if clean else str(nxt)
             self.pipe.note(f"batch folders now {label}, next ones follow")
@@ -629,14 +722,20 @@ class App:
             return {"ok": False, "error": f"cannot use that note folder: {exc}"}
         self.note_dir = nd
         self.note_name = (note_name or "").strip() or MANIFEST
-        self.pipe.on_batch_done = self.note_batch
+        if not self.grade:
+            lut = "__none__"
+        # The note tells the bulk loader to pick a folder up. Plain crops are not
+        # an order, so they never announce themselves there.
+        self.pipe.on_batch_done = self.note_batch if self.grade else None
         n = self.pipe.resume_from_disk()      # nothing already cut is stranded
+        self.pipe.unresumed = 0
         res = self.set_look(lut)
         if res.get("ok"):
             # Numbering continues after any folders already in the destination.
             n0 = max(self.pipe.batch_no, self.pipe._next_free_batch_no()) \
                 if self.pipe.out is not None else self.pipe.batch_no
-            self.pipe.note(f"delivering to {outp} as {clean}{n0}, {clean}{n0 + 1}, ...")
+            self.pipe.note(f"delivering to {outp / clean if clean else outp}" if self.pipe.once else
+                           f"delivering to {outp} as {clean}{n0}, {clean}{n0 + 1}, ...")
         return {"ok": bool(res.get("ok")), "look": res.get("look"),
                 "out": self.out, "prefix": clean, "resumed": n}
 
@@ -647,6 +746,8 @@ class App:
             self.suite._lut_name = None
             self.suite._lut_asked = True
             self.suite.look_event.set()          # release a waiting batch
+            if self.pipe is not None:
+                self.pipe.note(f"no look — from batch #{self.pipe.batch_no}")
             return {"ok": True, "look": None}
         ok = self.suite.change_lut(name)
         if ok and self.pipe is not None:
@@ -658,7 +759,7 @@ class App:
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Tether Room</title>
+<title>Finish Room</title>
 <!--@THEME_HEAD@-->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
@@ -701,6 +802,24 @@ main{padding:22px;min-width:0}aside{border-left:1px solid var(--line);background
  color:inherit;border:1px solid var(--line);border-radius:6px;padding:5px 7px;text-align:right}
 .cs input[type=number]:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .cs .hintx{display:block;margin:-6px 0 0 26px}
+.cs .num+.hintx{margin-left:0}
+.cs .grp{margin:8px 0 0;padding-top:12px;border-top:1px solid var(--line)}
+.cs .grp:first-child{margin:0;padding:0;border:0}
+.cs select{font:inherit;font-size:12.5px;background:var(--ground);color:inherit;border:1px solid var(--line);
+ border-radius:6px;padding:5px 7px}
+.cs select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.cs details{border-top:1px solid var(--line);padding-top:10px}
+.cs summary{cursor:pointer;font-size:13px;font-weight:600}
+.cs details>div{display:grid;gap:11px;margin-top:11px}
+.modes{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0 4px}
+.modes label{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:8px;
+ padding:11px 13px;cursor:pointer}
+.modes label:has(input:checked){border-color:var(--accent);background:var(--panel-2)}
+.modes b{display:block;font-size:14px}.modes span span{color:var(--muted);font-size:12.5px;line-height:1.4;display:block}
+@media(max-width:640px){.modes{grid-template-columns:1fr}}
+.notice{display:flex;align-items:center;gap:14px;background:var(--panel);border:1px solid var(--accent);
+ border-radius:9px;padding:14px 17px;margin-bottom:18px}
+.notice div{flex:1;min-width:0;overflow-wrap:anywhere}.notice b{display:block}.notice span{color:var(--muted);font-size:13.5px}
 .cs .cs-foot{display:flex;align-items:center;gap:10px}
 .fld{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:14px 16px}
 .fld h3{margin:6px 0 0;font-size:15px}
@@ -837,7 +956,7 @@ td.mono{font-family:var(--mono);font-size:12.5px}
 @media(max-width:560px){main{padding:16px}.sheet-body{grid-template-columns:1fr}
  .looks{max-height:140px;border-right:0;border-bottom:1px solid var(--line)}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-/* ---- Tether Room specifics ---- */
+/* ---- Finish Room specifics ---- */
 .pill{display:inline-flex;align-items:center;gap:8px;padding:5px 13px 5px 11px;border-radius:999px;
  background:var(--panel-3);border:1px solid var(--line);color:var(--muted)}
 body[data-s=running] .pill{background:var(--live-soft);border-color:var(--live-line);color:var(--accent)}
@@ -863,7 +982,7 @@ body[data-s=paused] .dot,body[data-s=stopping] .dot,body[data-s=switching] .dot{
 </style></head><body>
 
 <div class="bar">
-  <div class="brand">Tether Room</div>
+  <div class="brand">Finish Room</div>
   <span class="pill" id="pill"><span class="dot" id="dot"></span><span class="state" id="statetext">loading</span></span>
   <span class="chip" id="lookchip" hidden><span class="sw" id="chipsw"></span>
     <b id="chipname"></b></span>
@@ -888,40 +1007,51 @@ body[data-s=paused] .dot,body[data-s=stopping] .dot,body[data-s=switching] .dot{
  <main>
   <section class="setup hero" id="setup">
     <div class="fld">
-      <p class="kicker">To begin</p><h3>Which folder should I watch?</h3>
-      <p style="margin:6px 0 0;color:var(--muted);font-size:13.5px">
-        Photos are cropped as they land. Once the first crops appear I&rsquo;ll ask
-        which look to apply and where to save the finished photos. Check the
-        <b>Crop settings</b> on the right first: they are applied when you start.</p>
+      <p class="kicker">To begin</p><h3>What do you want to do?</h3>
+      <div class="modes" role="radiogroup" aria-label="How to work">
+        <label><input type="radio" name="mode" id="m-crop" value="crop"><span><b>Crop only</b>
+          <span>Works through a folder. The colours stay as they are.</span></span></label>
+        <label><input type="radio" name="mode" id="m-lut" value="lut"><span><b>Crop + LUT</b>
+          <span>Works through a folder and applies a look you choose.</span></span></label>
+        <label><input type="radio" name="mode" id="m-live" value="live" checked><span><b>Live: crop + LUT</b>
+          <span>Watches a folder and finishes photos as they land.</span></span></label>
+      </div>
+      <p style="margin:6px 0 0;color:var(--muted);font-size:13.5px"><span id="m-hint"></span>
+        Check the <b>Settings</b> on the right first: they are applied when you start.</p>
       <div class="row"><span class="val empty" id="watchval">no folder chosen</span>
         <button id="pickwatch">Browse&hellip;</button></div>
+      <label class="recrop"><input type="checkbox" id="s-recur"> Include photos in subfolders</label>
       <label class="recrop"><input type="checkbox" id="recrop"> Crop photos again that an earlier run of this folder already cropped</label>
       <span class="hintx">Off: a stopped run carries on where it finished and skips photos already cropped.</span>
     </div>
     <div><button class="primary" id="startbtn" disabled>Start watching</button></div>
     <ol class="steps">
-      <li><b>1</b><div><h4>Pick a folder</h4><p>Photos are cropped the moment they land from the camera.</p></div></li>
-      <li><b>2</b><div><h4>Choose a look</h4><p>Previewed on your own crops, applied batch by batch.</p></div></li>
-      <li><b>3</b><div><h4>Finished folders</h4><p>Retouched, numbered, 100 to a folder, with a delivery note.</p></div></li>
+      <li><b>1</b><div><h4>Pick a folder</h4><p>A finished one, or the one your camera is sending photos to.</p></div></li>
+      <li><b>2</b><div><h4 id="st2h">Choose a look</h4><p id="st2p">Previewed on your own crops, applied batch by batch.</p></div></li>
+      <li><b>3</b><div><h4>Finished photos</h4><p id="st3p"></p></div></li>
     </ol>
   </section>
 
   <div id="live" style="display:none">
+    <div class="notice" id="notice" role="status" hidden><div><b id="nt-t"></b><span id="nt-s"></span></div>
+      <button class="primary" id="nt-b"></button></div>
     <div class="flow">
       <section class="stage active">
-        <p class="kicker">Stage 1 · continuous</p><h3>Crop</h3>
+        <p class="kicker" id="st1">Stage 1 · continuous</p><h3>Crop</h3>
         <div class="sub" id="w1">—</div>
         <div class="nums">
-          <div class="num"><div class="v" id="n-seen">0</div><div class="l">arrived</div></div>
+          <div class="num"><div class="v" id="n-seen">0</div><div class="l" id="l-seen">arrived</div></div>
           <div class="num"><div class="v" id="n-crop">0</div><div class="l">cropped</div></div>
           <div class="num"><div class="v" id="n-q">0</div><div class="l">queued</div></div>
         </div>
+        <div class="meter" id="pmeter" hidden><div class="top"><span>photos in this folder</span><span id="plab"></span></div>
+          <div class="track"><div class="fill" id="pfill" style="width:0"></div></div></div>
         <div class="meter"><div class="top"><span>next batch</span><span id="qlab">0 / 100</span></div>
           <div class="track"><div class="fill" id="qfill" style="width:0"></div></div></div>
       </section>
       <div class="arrow"><span>▸</span><span class="cnt" id="bs">100</span><span>▸</span></div>
       <section class="stage" id="gstage">
-        <p class="kicker">Stage 2 · per batch</p><h3>Grade</h3>
+        <p class="kicker">Stage 2 · per batch</p><h3 id="st2">Grade</h3>
         <div class="sub" id="gsub">idle</div>
         <div class="nums">
           <div class="num"><div class="v" id="n-b">0</div><div class="l">batches</div></div>
@@ -931,7 +1061,7 @@ body[data-s=paused] .dot,body[data-s=stopping] .dot,body[data-s=switching] .dot{
     </div>
     <p class="kicker" style="margin-bottom:10px">Folders</p>
     <table><tbody>
-      <tr><td style="width:110px">Monitoring</td><td class="mono" id="t-watch">—</td></tr>
+      <tr><td style="width:110px" id="l-watch">Monitoring</td><td class="mono" id="t-watch">—</td></tr>
       <tr><td>Retouched</td><td class="mono" id="t-out">—</td></tr>
     </tbody></table>
     <div class="activity"><p class="kicker" style="margin:22px 0 9px">Activity</p><div class="log" id="log"></div></div>
@@ -939,19 +1069,46 @@ body[data-s=paused] .dot,body[data-s=stopping] .dot,body[data-s=switching] .dot{
  </main>
 
  <aside>
-  <div><p class="kicker" style="margin-bottom:9px">Crop settings</p>
+  <div><p class="kicker" style="margin-bottom:9px">Settings</p>
     <div class="card cs" id="cs">
-      <label><input type="checkbox" id="s-good"> Also keep Good crops</label>
-      <span class="hintx" id="s-goodhint">Off: only Premium crops are saved at all.</span>
-      <label><input type="checkbox" id="s-cut"> Skip runners cut off by the photo&rsquo;s edge</label>
-      <span class="hintx">Left or right edge (and close-ups touching the top).</span>
-      <label class="num"><span>Premium needs sharpness of at least</span>
+      <p class="kicker grp">Which runners</p>
+      <label class="num"><span>Sharpness at least</span>
         <input type="number" id="s-sharp" min="0" max="5000" step="10"></label>
-      <span class="hintx">Engine default 180. 0 turns the check off.</span>
-      <label class="num"><span>Runner at least (% of photo height)</span>
+      <span class="hintx">Higher is stricter. 0 turns the check off.</span>
+      <label class="num"><span>Runner height at least (% of photo)</span>
         <input type="number" id="s-height" min="1" max="90" step="1"></label>
       <span class="hintx" id="s-heighthint">Smaller runners are skipped.</span>
-      <label><input type="checkbox" id="s-del"> Delete each native-size crop once delivered</label>
+      <label class="num"><span>Distance from the edge (%)</span>
+        <input type="number" id="s-zone" min="0" max="40" step="1"></label>
+      <span class="hintx">Runners closer to the photo&rsquo;s edge are skipped.</span>
+      <label class="num"><span>Premium score at least</span>
+        <input type="number" id="s-score" min="40" max="100" step="1"></label>
+      <span class="hintx">Overall quality, 0 to 100. Higher gives fewer, better crops.</span>
+      <label><input type="checkbox" id="s-cut"> Skip runners cut off by the photo&rsquo;s edge</label>
+      <label><input type="checkbox" id="s-good"> Also keep Good crops</label>
+      <span class="hintx" id="s-goodhint">Off: only Premium crops are saved at all.</span>
+      <p class="kicker grp">Finished photos</p>
+      <label class="num"><span>Image height (px)</span>
+        <input type="number" id="s-px" min="1000" max="8000" step="100"></label>
+      <label class="num"><span>Sharpening</span>
+        <select id="s-sharpen"><option value="none">None</option><option value="light">Light</option>
+          <option value="medium">Medium</option><option value="strong">Strong</option></select></label>
+      <label class="num"><span>Look strength (%)</span>
+        <input type="number" id="s-lut" min="0" max="100" step="5"></label>
+      <label class="num"><span>JPEG quality</span>
+        <input type="number" id="s-jpeg" min="60" max="100" step="1"></label>
+      <label class="num"><span>Photos per folder</span>
+        <input type="number" id="s-batch" min="1" max="5000" step="10"></label>
+      <span class="hintx">Live only. The other two save everything in one folder.</span>
+      <details><summary>Advanced</summary><div>
+        <label class="num"><span>Detection confidence (%)</span>
+          <input type="number" id="s-conf" min="5" max="95" step="1"></label>
+        <span class="hintx">Lower finds more people, and more mistakes.</span>
+        <label><input type="checkbox" id="s-fence"> Skip runners behind a fence</label>
+        <label><input type="checkbox" id="s-pre"> Skip dark or soft photos unread</label>
+        <span class="hintx">Leave off for night photos with flash.</span>
+        <label><input type="checkbox" id="s-del"> Delete each native-size crop once delivered</label>
+      </div></details>
       <div class="cs-foot"><button class="primary" id="s-apply">Apply</button>
         <span class="hintx" id="s-state">applies to the next photo</span></div>
     </div></div>
@@ -1007,13 +1164,16 @@ body[data-s=paused] .dot,body[data-s=stopping] .dot,body[data-s=switching] .dot{
     <input id="jobspot" type="text" placeholder="e.g. finish" autocomplete="off"
            spellcheck="false" aria-label="Spot name, also used for the folder names">
     <span class="hintx" id="namehint">names the folders</span>
-    <span class="kicker" style="flex:none">Order no.</span>
-    <input id="joborder" type="text" placeholder="e.g. 19887" autocomplete="off"
+    <span class="kicker ordr" style="flex:none">Order no.</span>
+    <input class="ordr" id="joborder" type="text" placeholder="e.g. 19887" autocomplete="off"
            aria-label="Order number">
-    <span class="kicker" style="flex:none">Description</span>
-    <input id="jobdesc" type="text" placeholder="e.g. 10k men, wet conditions"
+    <span class="kicker ordr" style="flex:none">Description</span>
+    <input class="ordr" id="jobdesc" type="text" placeholder="e.g. 10k men, wet conditions"
            autocomplete="off" aria-label="Description">
   </div>
+  <div class="dest" id="plainrow" hidden><span style="flex:1;color:var(--muted);font-size:13.5px">Saved in one
+    folder at the size and sharpening from the Settings, without a look or a delivery note.</span>
+    <button class="primary" id="plainapply">Save the crops here</button></div>
   <div class="sheet-body">
     <div class="looks" id="looks"></div>
     <div class="pv">
@@ -1040,8 +1200,8 @@ function toast(m){const t=$('toast');t.textContent=m;t.classList.add('on');
 
 /* ---- folder browser ---- */
 function openBrowse(which){target=which;
-  $('btitle').textContent = which==='change' ? 'Switch to a different folder to monitor'
-    : which==='watch' ? 'Folder to monitor'
+  $('btitle').textContent = which==='change' ? 'Switch to a different folder'
+    : which==='watch' ? 'Folder with the photos'
     : which==='note' ? 'Where should the delivery note be written?'
     : 'Where should the finished photos go?';
   $('buse').textContent = which==='change' ? 'Switch to this folder' : 'Use this folder';
@@ -1078,8 +1238,9 @@ $('bnewname').addEventListener('keydown',e=>{ if(e.key==='Enter'){e.preventDefau
   else if(e.key==='Escape'){e.stopPropagation();closeNew();} });
 function spotHint(){
   const v=($('jobspot').value||'').trim().replace(/[^A-Za-z0-9 _.-]/g,'');
-  $('namehint').textContent = v
-    ? ('folders and rows: ' + v + '1, ' + v + '2, ' + v + '3\u2026')
+  $('namehint').textContent = ST.once
+    ? (v ? 'all in one folder: ' + v : 'optional: a subfolder with this name')
+    : v ? ('folders and rows: ' + v + '1, ' + v + '2, ' + v + '3\u2026')
     : 'names the folders';}
 $('jobspot').addEventListener('input', spotHint);
 $('wdown').onclick=()=>bumpWorkers(-4);
@@ -1114,33 +1275,59 @@ $('buse').onclick=()=>{ if(!bpath){toast('Pick a folder first');return;}
 
 /* ---- crop settings ---- */
 let CS_INIT=false;
+const NUMS={safe_zone_percent:'s-zone',premium_score:'s-score',target_height:'s-px',jpeg_quality:'s-jpeg',
+  sharpening:'s-sharpen',lut_strength_pct:'s-lut',batch_size:'s-batch',conf_pct:'s-conf'};
+const CHECKS={pre_check:'s-pre',reject_fence:'s-fence',recursive:'s-recur'};
 function fillSettings(c){ if(!c||c.premium_min_sharpness===undefined) return;
   $('s-good').checked=!!c.keep_good; $('s-del').checked=!!c.delete_after; $('s-cut').checked=!!c.skip_cut_off;
   $('s-sharp').value=c.premium_min_sharpness; $('s-height').value=c.min_height_pct;
   $('s-heighthint').textContent='Smaller runners are skipped (never under '+c.min_box_height_px+' px tall).';
+  for(const k in NUMS) if(c[k]!==undefined) $(NUMS[k]).value=c[k];
+  for(const k in CHECKS) if(c[k]!==undefined) $(CHECKS[k]).checked=!!c[k];
   goodHint(); }
+$('cs').addEventListener('input',()=>{ $('s-state').textContent='changed \u2014 not applied yet'; });
 function goodHint(){ $('s-goodhint').textContent = $('s-good').checked
   ? 'On: Good crops are saved to B_Good in the work folder, not delivered.'
   : 'Off: only Premium crops are saved at all.'; }
 $('s-good').addEventListener('change',goodHint);
 function applySettings(){
+  const x={}; for(const k in NUMS) x[k]=$(NUMS[k]).value;
+  for(const k in CHECKS) x[k]=$(CHECKS[k]).checked;
   return j('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({keep_good:$('s-good').checked,delete_after:$('s-del').checked,skip_cut_off:$('s-cut').checked,
+    body:JSON.stringify({...x,keep_good:$('s-good').checked,delete_after:$('s-del').checked,skip_cut_off:$('s-cut').checked,
       premium_min_sharpness:$('s-sharp').value,min_height_pct:$('s-height').value})}).then(r=>{
     if(!r.ok){ toast(r.error||'could not apply the settings'); return false; }
     fillSettings(r.settings);
     $('s-state').textContent = r.saved ? 'applied and saved' : 'applied (could not be saved to the file)';
     return true; });}
-$('s-apply').onclick=()=>{ applySettings().then(ok=>{ if(ok) toast('Crop settings applied'); }); };
+$('s-apply').onclick=()=>{ applySettings().then(ok=>{ if(ok) toast('Settings applied'); }); };
+
+/* ---- folder or live ---- */
+const mode=()=>$('m-crop').checked?'crop':$('m-lut').checked?'lut':'live', isOnce=()=>mode()!=='live';
+function modeChanged(){ const m=mode();
+  $('startbtn').textContent=isOnce()?'Start':'Start watching';
+  $('m-hint').textContent=m==='crop'?'Once the first crops appear I\u2019ll ask where to save them.'
+    :'Once the first crops appear I\u2019ll ask which look to apply and where to save the finished photos.';
+  $('st2h').textContent=m==='crop'?'Choose where to save':'Choose a look';
+  $('st2p').textContent=m==='crop'?'Asked once, while the cropping carries on.':'Previewed on your own crops, applied batch by batch.';
+  $('st3p').textContent=m==='live'?'In numbered folders with a fixed number of photos each.':'All in one folder.';
+  try{localStorage.setItem('tr-mode',m);}catch(e){} }
+try{ const m=localStorage.getItem('tr-mode'); if(m==='crop'||m==='lut') $('m-'+m).checked=true; }catch(e){}
+['crop','lut','live'].forEach(m=>{ $('m-'+m).onchange=modeChanged; }); modeChanged();
+let NEWJOB=false;                       // back on the start screen after a finished run
+function newJob(){ NEWJOB=true; asked=false; DEST=''; $('recrop').checked=false;
+  $('live').style.display='none'; $('setup').style.display=''; $('startbtn').disabled=!ST.watch;
+  if(ST.watch){ $('watchval').textContent=ST.watch; $('watchval').classList.remove('empty'); } }
 
 /* ---- start / stop ---- */
 $('startbtn').onclick=()=>{ $('startbtn').disabled=true;
   applySettings().then(ok=>{
     if(!ok){ $('startbtn').disabled=false; return; }
     j('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({watch:ST.watch,recrop:$('recrop').checked})}).then(r=>{
+      body:JSON.stringify({watch:ST.watch,recrop:$('recrop').checked,once:isOnce(),grade:mode()!=='crop'})}).then(r=>{
+        if(r.ok){ NEWJOB=false; asked=false; sel=null; }
         if(!r.ok){toast(r.error||'could not start');$('startbtn').disabled=false;}
-        else toast('Watching '+ST.watch);});});};
+        else toast((isOnce()?'Working through ':'Watching ')+ST.watch);});});};
 $('stopbtn').onclick=()=>{ $('stopbtn').disabled=true;
   j('/api/stop',{method:'POST'}).then(()=>toast('Stopping \u2014 finishing the photos already being cropped')); };
 $('skipbtn').onclick=()=>{ j('/api/skip_delivery',{method:'POST'}).then(r=>{
@@ -1162,6 +1349,7 @@ $('pausebtn').onclick=()=>{ const turnOn = !GRADING;
 
 /* ---- look picker ---- */
 function openPicker(){ openedAt=ST.cropped||0; $('picker').classList.add('on');
+  if(ST.grade===false) return;               // crops only: just the destination
   buildLooks(); showLook(sel||LOOKS[0]);
   // Re-draw the samples across everything cropped so far, then repaint. Keeps
   // the four crops representative of the whole batch rather than of whatever
@@ -1176,18 +1364,20 @@ function openPicker(){ openedAt=ST.cropped||0; $('picker').classList.add('on');
 $('lookbtn').onclick=openPicker;
 $('pcancel').onclick=()=>$('picker').classList.remove('on');
 
+const NONE='__none__', lookName=n=>n===NONE?'No look':n.replace(/\.cube$/,'');
+const inUse=()=>ST.look||(ST.asked?NONE:null);
 function buildLooks(){ const L=$('looks'); if(L.dataset.n==String(LOOKS.length))return;
   L.dataset.n=String(LOOKS.length); L.innerHTML='';
   LOOKS.forEach(n=>{const b=document.createElement('button');b.className='lb2';
     b.innerHTML='<img alt="" loading="lazy" src="/api/tile?size=rail&lut='+
       encodeURIComponent(n)+'&i=0"><span class="nm"></span><span class="cur"></span>';
-    b.querySelector('.nm').textContent=n.replace(/\.cube$/,'');
+    b.querySelector('.nm').textContent=lookName(n);
     b.onclick=()=>showLook(n); L.appendChild(b);});}
 
 function showLook(n, bust){ sel=n; bust=bust||'';
   [...$('looks').children].forEach((b,i)=>{b.setAttribute('aria-current',LOOKS[i]===n);
-    b.querySelector('.cur').textContent=(LOOKS[i]===ST.look)?'in use':'';});
-  $('pvname').textContent=n.replace(/\.cube$/,'');
+    b.querySelector('.cur').textContent=(LOOKS[i]===inUse())?'in use':'';});
+  $('pvname').textContent=lookName(n);
   const T=$('tiles'); T.innerHTML='';
   if(!ST.has_crops){$('nocrops').style.display='block';return;}
   $('nocrops').style.display='none';
@@ -1198,25 +1388,25 @@ function showLook(n, bust){ sel=n; bust=bust||'';
     im.onerror=()=>{f.remove();};
     f.querySelector('.shot').onclick=()=>{
       $('lbimg').src='/api/tile?lut='+encodeURIComponent(n)+'&i='+i+'&big=1';
-      $('lbcap').textContent=n.replace(/\.cube$/,'');
+      $('lbcap').textContent=lookName(n);
       $('lb').classList.add('on');};
     T.appendChild(f);}}
 
+$('plainapply').onclick=()=>$('apply').click();
 $('apply').onclick=()=>{
   const dest = DEST || ST.out;
   if(!dest){toast('Choose where to save the finished photos first');return;}
   const btn=$('apply'), was=btn.textContent;
   btn.disabled=true; btn.textContent='Applying…';        // no double submits
   j('/api/deliver',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({lut:sel,out:dest,
+    body:JSON.stringify({lut:ST.grade===false?NONE:sel,out:dest,
       spot:($('jobspot').value||''),order:($('joborder').value||''),
       desc:($('jobdesc').value||''),note_dir:NOTEDIR,
       note_name:($('notename').value||'')})}).then(r=>{
       btn.disabled=false; btn.textContent=was;
       if(!r.ok){toast(r.error||'could not start delivering');return;}
-      const nm=sel.replace(/\.cube$/,'');
-      const first=(r.prefix?r.prefix+'_1':'1');
-      toast(nm + ' applied — delivering to ' + r.out + ' / ' + first
+      const first=ST.once?(r.prefix||''):(r.prefix||'')+'1';
+      toast((ST.grade===false?'Destination':lookName(sel)) + (ST.grade===false?' set':' applied')+' — delivering to ' + r.out + (first?' / ' + first:'')
             + (r.resumed ? '  (' + r.resumed + ' crops resumed)' : ''));
       markInUse(); $('picker').classList.remove('on');});};
 
@@ -1231,22 +1421,38 @@ addEventListener('keydown',e=>{if(e.key!=='Escape')return;
 
 /* ---- poll ---- */
 const fmt=n=>Number(n||0).toLocaleString('en-US');
+let NTACT=null;
+$('nt-b').onclick=()=>{ if(NTACT) NTACT(); };
+function notice(s,running){ let t='',d='',b='',f=null;
+  if(running&&s.needs_setup&&!s.stopping){ t=s.all_cropped?'All photos are cropped. Nothing is delivered yet.':'Crops are ready to deliver.';
+    d=s.grade?'Choose a look and where to save the finished photos.':'Choose where to save the crops.'; b='Choose'; f=openPicker; }
+  else if(s.completed&&!s.switching){ t='Finished.';
+    d=!s.seen?'There are no JPEG photos in this folder.'
+      :!s.cropped_run&&!s.delivered?'Every photo here was already cropped by an earlier run.'
+      :fmt(s.cropped_run)+' photos cropped, '+fmt(s.delivered)+' crops delivered'+(s.out?' to '+s.out:'')+'.'
+        +(s.failed?' '+fmt(s.failed)+' could not be delivered (see _failed).':'');
+    b='New job'; f=newJob; }
+  $('notice').hidden=!t; $('nt-t').textContent=t; $('nt-s').textContent=d; $('nt-b').textContent=b; NTACT=f; }
 function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch||s.watch,out:ST.out||s.out});
-  LOOKS=s.luts||[];
+  LOOKS=(s.luts||[]).concat(NONE);
   if(!CS_INIT&&s.settings&&s.settings.premium_min_sharpness!==undefined){ fillSettings(s.settings); CS_INIT=true; }
   const running=s.status==='running';
   $('dot').className='dot'+(running?' on':(s.status==='error'?' err':''));
   $('statetext').textContent = s.switching ? 'switching folder'
                              : s.stopping ? ('stopping \u00b7 '+(s.in_flight||0)+' in progress \u00b7 '+(s.queued||0)+' queued')
                              : (running&&s.cropping_on===false) ? 'cropping paused'
+                             : (running&&s.all_cropped) ? (s.needs_setup?'waiting for you':s.grading_on===false?'delivery paused':'delivering')
+                             : s.completed ? 'finished'
                              : s.status==='loading'?'loading model':s.status;
   document.body.dataset.s = s.switching ? 'switching' : s.stopping ? 'stopping'
     : (running&&s.cropping_on===false) ? 'paused' : (s.status||'ready');
   $('stopbtn').disabled=!running||!!s.switching||!!s.stopping;
   $('skipbtn').hidden=!(s.stopping&&(s.queued||0)>0);
-  $('resumebtn').hidden=!(s.status==='stopped'&&!s.switching&&s.watch); $('lookbtn').disabled=!(s.luts&&s.luts.length);
+  $('resumebtn').hidden=!(s.status==='stopped'&&!s.switching&&s.watch);
+  $('resumebtn').textContent=s.completed?'Check for new photos':'Resume'; $('lookbtn').disabled=!running;
   $('changebtn').hidden = !((running||s.status==='stopped') && !s.switching);
-  if(running||s.status==='stopped'){$('setup').style.display='none';$('live').style.display='block';}
+  if(running) NEWJOB=false;
+  if((running||s.status==='stopped')&&!NEWJOB){$('setup').style.display='none';$('live').style.display='block';}
   $('n-seen').textContent=fmt(s.seen); $('n-crop').textContent=fmt(s.cropped);
   $('n-q').textContent=fmt(s.queued); $('n-b').textContent=fmt(s.batches);
   $('n-d').textContent=fmt(s.delivered);
@@ -1254,7 +1460,16 @@ function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch
   const q=Math.min(s.batch_size,s.queued);
   $('qlab').textContent=q+' / '+s.batch_size;
   $('qfill').style.width=(q/s.batch_size*100)+'%';
-  $('w1').textContent=(s.workers||0)+' crop workers';
+  $('w1').textContent=(s.workers||0)+' crop workers'+(s.crop_processes?' in '+s.crop_processes+' processes':'');
+  $('st1').textContent='Stage 1 \u00b7 '+(s.once?'whole folder':'continuous');
+  $('l-seen').textContent=s.once?'photos':'arrived'; $('l-watch').textContent=s.once?'Photos':'Monitoring';
+  $('pmeter').hidden=!s.once;
+  if(s.once){ const left=Math.max(0,s.seen-s.cropped), rate=s.elapsed>5?s.cropped_run/s.elapsed:0;
+    const mins=rate?left/rate/60:0;
+    $('plab').textContent=fmt(s.cropped)+' / '+fmt(s.seen)
+      +(running&&left&&rate?' \u00b7 about '+(mins<1?'1 min':Math.round(mins)+' min')+' left':'');
+    $('pfill').style.width=(s.seen?s.cropped/s.seen*100:0)+'%'; }
+  notice(s,running);
   $('gsub').textContent = (!GRADING ? 'paused by you — queue still filling'
                         : (s.grading ? 'grading a batch' : 'idle'))
     + (s.failed ? ' · '+s.failed+' crop'+(s.failed===1?'':'s')+' given up (see _failed)' : '');
@@ -1269,11 +1484,14 @@ function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch
   if(mf) mf.textContent = s.manifest
     ? s.manifest_lines+' folder'+(s.manifest_lines===1?'':'s')+' logged'
     : 'not set';
+  if(mf && s.grade===false) mf.textContent='off';
   if(mf && s.manifest) mf.title = s.manifest;
   if(document.activeElement !== $('notename') && !$('notename').value && s.note_name
      && s.note_name !== 'delivery.txt') $('notename').value = s.note_name;
   if(!NOTEDIR && s.note_dir){ NOTEDIR = s.note_dir;
     $('noteval').textContent = s.note_dir; $('noteval').classList.remove('empty'); }
+  if(!s.look&&s.asked&&s.out){ $('side-name').textContent='No look'; $('side-file').textContent='delivered ungraded';
+    $('side-img').style.display='none'; $('side-img').dataset.l=''; }
   if(s.look){$('side-name').textContent=s.look.replace(/\.cube$/,'');
     $('side-file').textContent=s.look;
     const im=$('side-img'); if(s.has_crops){im.style.display='block';
@@ -1283,7 +1501,7 @@ function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch
     d.textContent=m; L.appendChild(d);});
   if($('picker').classList.contains('on')){
     const since=Math.max(0,(s.cropped||0)-openedAt);
-    $('keep').textContent='Cropping continues — '+since+(since===1?' photo':' photos')+' since you opened this';}
+    $('keep').textContent=s.all_cropped?'All photos are cropped':'Cropping continues — '+since+(since===1?' photo':' photos')+' since you opened this';}
   // always-visible confirmation of the applied look
   const chip=$('lookchip');
   if(s.look){ chip.hidden=false; $('chipname').textContent=s.look.replace(/\.cube$/,'');
@@ -1292,7 +1510,7 @@ function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch
   } else chip.hidden=true;
   GRADING = s.grading_on !== false;
   CROPPING = s.cropping_on !== false;
-  const cb=$('cpausebtn'); cb.hidden=!running||!!s.stopping;
+  const cb=$('cpausebtn'); cb.hidden=!running||!!s.stopping||!!s.all_cropped;
   cb.textContent = CROPPING ? 'Pause cropping' : 'Resume cropping';
   cb.style.borderColor = CROPPING ? '' : 'var(--accent)';
   cb.style.color = CROPPING ? '' : 'var(--accent)';
@@ -1303,13 +1521,20 @@ function tick(){ j('/api/state').then(s=>{ ST=Object.assign({},s,{watch:ST.watch
   pb.textContent = GRADING ? 'Pause grading' : 'Resume grading';
   pb.style.borderColor = GRADING ? '' : 'var(--accent)';
   pb.style.color = GRADING ? '' : 'var(--accent)';
-  const wc=$('wctl'); wc.hidden=!running;
+  const wc=$('wctl'); wc.hidden=!running||!!s.all_cropped;
   if(running){ const shown=s.want_workers||s.workers;
     if($('wnow').textContent!=String(shown)) $('wnow').textContent=shown;
     $('wnow').style.color = (s.workers===s.want_workers)?'':'var(--accent)';}
-  $('ptitle').textContent = s.out ? 'Change the look' : 'Crops are coming in';
+  const plain=s.grade===false;
+  document.querySelector('.sheet-body').hidden=plain; $('noterow').hidden=plain; $('plainrow').hidden=!plain;
+  document.querySelectorAll('#jobrow .ordr').forEach(e=>{e.hidden=plain;});
+  $('ptitle').textContent = plain ? 'Where should the crops go?' : s.out ? 'Change the look' : 'Crops are coming in';
   $('apply').textContent = s.out ? 'Apply from next batch'
                                  : 'Use this look & start delivering';
+  $('plainapply').textContent = s.out ? 'Apply from next batch' : 'Save the crops here';
+  $('lookbtn').textContent = plain ? 'Change destination' : 'Change look';
+  $('st2').textContent = plain ? 'Finish' : 'Grade';
+  $('pausebtn').title = plain ? 'Holds stage 2' : '';
   // Destination and folder name stay editable for the whole run: a name set
   // only in the first seconds could never be corrected afterwards.
   if(!DEST && !s.out && s.last_out) DEST = s.last_out;   // offered again after a folder switch
@@ -1386,7 +1611,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/api/start":
             b = self._body()
-            self._json(self.app.start(b.get("watch", ""), bool(b.get("recrop"))))
+            self._json(self.app.start(b.get("watch", ""), bool(b.get("recrop")), bool(b.get("once")),
+                                      bool(b.get("grade", True))))
         elif u.path == "/api/stop":
             self._json(self.app.stop())
         elif u.path == "/api/cropping":
@@ -1426,7 +1652,7 @@ def main() -> None:
     handler = type("Bound", (Handler,), {"app": app})
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), handler)
     url = f"http://127.0.0.1:{PORT}/"
-    print(f"\n  Tether Room — {url}\n  (Ctrl+C to quit)\n")
+    print(f"\n  Finish Room {VERSION} — {url}\n  (Ctrl+C to quit)\n")
     try:
         webbrowser.open(url)
     except Exception:
@@ -1435,6 +1661,9 @@ def main() -> None:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\nbye")
+    finally:
+        if app.suite is not None:
+            app.suite.stop_processes()
 
 
 if __name__ == "__main__":
