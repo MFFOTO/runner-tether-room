@@ -18,7 +18,7 @@
   },
   "selection_filters": {
     "enable_safe_zone": true,
-    "safe_zone_percent": 12,
+    "safe_zone_percent": 5,
     "min_height_ratio": 0.15,
     "min_box_height_px": 220,
     "conf_threshold": 0.33,
@@ -127,7 +127,7 @@
     "rejects_folder": "_rejects_stage6"
   },
   "pre_check": {
-    "enabled": true,
+    "enabled": false,
     "min_image_sharpness": 50.0,
     "min_image_brightness": 30.0,
     "max_image_brightness": 230.0
