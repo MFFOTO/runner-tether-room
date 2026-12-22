@@ -14,7 +14,7 @@
   "detector": {
     "imgsz": "auto",
     "iou": 0.55,
-    "max_det": 120
+    "max_det": 150
   },
   "selection_filters": {
     "enable_safe_zone": true,

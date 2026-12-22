@@ -39,15 +39,10 @@ This script does all of the following automatically:
 
 If it ends with `Done.` everything is in place. If you see `[ERROR]`, read the message – it is usually a missing Python on PATH or no internet connection.
 
-## 4. (Optional) NVIDIA GPU
+## 4. NVIDIA GPU
 
-Only if the PC has an NVIDIA graphics card:
-
-```
-.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu124
-```
-
-Check that it works:
+Nothing to do: on a PC with an NVIDIA graphics card `setup.bat` installs the CUDA build of torch
+and checks that it works. To check by hand:
 
 ```
 .venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"

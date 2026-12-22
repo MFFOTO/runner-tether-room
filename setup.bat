@@ -34,6 +34,26 @@ rem ---- 3. dependencies -------------------------------------------------
 echo.
 echo Installing dependencies ...
 "%PY%" -m pip install --upgrade pip >nul
+
+rem With an NVIDIA GPU, always the CUDA build of torch (cu128 also covers RTX 50xx).
+rem It goes in first, so requirements.txt does not pull the CPU build from PyPI.
+where nvidia-smi >nul 2>&1
+if errorlevel 1 (
+    echo No NVIDIA GPU found: torch is installed as the CPU build.
+    goto deps
+)
+echo NVIDIA GPU found: installing the CUDA build of torch ...
+rem pip would keep a CPU build with a higher version number, so remove it first.
+"%PY%" -c "import sys, torch; sys.exit(0 if torch.version.cuda else 1)" >nul 2>&1
+if errorlevel 1 "%PY%" -m pip uninstall -y torch torchvision >nul 2>&1
+"%PY%" -m pip install --upgrade torch torchvision --index-url https://download.pytorch.org/whl/cu128
+if errorlevel 1 (
+    echo [ERROR] Could not install the CUDA build of torch.
+    pause
+    exit /b 1
+)
+
+:deps
 "%PY%" -m pip install -r requirements.txt
 if errorlevel 1 (
     echo [ERROR] Dependency install failed.
@@ -41,10 +61,17 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo.
-echo For an NVIDIA GPU, install the CUDA build of torch as well (cu128 also covers RTX 50xx):
-echo    .venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu128
-echo (CPU-only works too, just slower.)
+where nvidia-smi >nul 2>&1
+if errorlevel 1 goto engine
+"%PY%" -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] This machine has an NVIDIA GPU, but torch cannot use it. Update the NVIDIA driver and run setup.bat again.
+    pause
+    exit /b 1
+)
+echo CUDA is working.
+
+:engine
 
 rem ---- 4. crop engine + LUTs ------------------------------------------
 echo.

@@ -11,6 +11,5 @@ pillow>=10.0
 tqdm>=4.66
 psutil>=5.9
 
-# torch arrives with ultralytics as a CPU build. For an NVIDIA GPU, install the
-# CUDA build explicitly -- roughly 3x faster end to end:
-#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+# torch arrives with ultralytics as a CPU build. On an NVIDIA machine setup.bat
+# installs the CUDA build (cu128) first, so this file does not replace it.

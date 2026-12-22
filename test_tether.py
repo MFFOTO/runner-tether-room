@@ -30,7 +30,8 @@ from PIL import Image, ImageCms
 # base-class behaviours the code under test calls.
 core = types.ModuleType("runner_suite_core")
 core.DEFAULT_CONFIG = {"quality_scoring": {"premium_only": False}, "performance": {"fast_path": True},
-                       "completeness_guard": {"edge_truncation_guard": True}}
+                       "completeness_guard": {"edge_truncation_guard": True},
+                       "image_quality": {"premium_sharpening": "light"}}
 
 
 def _deep_merge(base, override):                 # the engine's own, as it is
@@ -64,7 +65,7 @@ class _Base:
     def resize_final(self, img, enhance_mode="none"):
         return img
 
-    def sharpen_image(self, img):
+    def sharpen_image(self, img, level=None):
         return img
 
     def _quality_folder_name(self, quality_class):

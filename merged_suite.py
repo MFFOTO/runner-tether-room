@@ -73,6 +73,11 @@ MERGED_CONFIG_EXTRA: Dict[str, Any] = {
         "note_dir": "",                 # where delivery.txt goes; "" -> with the photos
         "stop_when_idle_sec": 0,        # >0: exit after this long with nothing new (for tests)
     },
+    # Stage 2 sharpens delivered images "strong"; the engine's own default is "medium".
+    "image_quality": {"sharpening": "strong"},
+    # The engine's AI rescue writes finished 4000 px files that would bypass stage 2
+    # (no LUT, never delivered), so it stays off here.
+    "borderline_ai": {"enabled": False},
     "lut": {
         "enabled": True,
         "lut_folder": "luts",          # folder of .cube files, relative to this repo
@@ -97,11 +102,13 @@ def _is_candidate(name: str) -> bool:
 
 def check_engine() -> None:
     """The crop engine is fetched, not vendored, so it can be older than this Tether Room.
-    It must have the skip-the-fence-check fast path, the edge guard and premium_only."""
+    It must have the skip-the-fence-check fast path, the edge guard, premium_only and
+    the sharpening levels (sharpen_image takes a level)."""
     missing = [name for name, ok in (
         ("quality_scoring.premium_only", "premium_only" in DEFAULT_CONFIG.get("quality_scoring", {})),
         ("performance.fast_path", "fast_path" in DEFAULT_CONFIG.get("performance", {})),
-        ("completeness_guard.edge_truncation_guard", "edge_truncation_guard" in DEFAULT_CONFIG.get("completeness_guard", {}))) if not ok]
+        ("completeness_guard.edge_truncation_guard", "edge_truncation_guard" in DEFAULT_CONFIG.get("completeness_guard", {})),
+        ("image_quality.premium_sharpening", "premium_sharpening" in DEFAULT_CONFIG.get("image_quality", {}))) if not ok]
     if missing:
         raise RuntimeError("runner_suite_core.py is older than this Tether Room needs (it lacks "
                            + ", ".join(missing) + "). Run:  python fetch_deps.py --update")
@@ -140,27 +147,13 @@ class MergedSuite(HighResRunnerSuite):
         if not getattr(self, "_finishing", False):
             # Keep the aspect trim -- it only removes padding, never rescales --
             # so stage 2 receives exactly the framing it would have had.
-            cp = self.cfg["crop"]
-            ratio = float(cp.get("aspect_ratio", 0.666))
-            h, w = crop.shape[:2]
-            current = w / max(1.0, h)
-            if current > ratio:
-                new_w = max(1, int(round(h * ratio)))
-                x0 = max(0, (w - new_w) // 2)
-                return crop[:, x0:x0 + new_w]
-            if current < ratio:
-                new_h = max(1, int(round(w / ratio)))
-                excess = h - new_h
-                top_frac = float(cp.get("vertical_trim_top_fraction", 0.25))
-                y0 = int(max(0, min(round(excess * top_frac), max(0, excess))))
-                return crop[y0:y0 + new_h, :]
-            return crop
+            return self._trim_to_aspect(crop)[0]
         return super().resize_final(crop, enhance_mode=enhance_mode)
 
-    def sharpen_image(self, image: Any) -> Any:
+    def sharpen_image(self, image: Any, level: Optional[str] = None) -> Any:
         if not getattr(self, "_finishing", False):
             return image
-        return super().sharpen_image(image)
+        return super().sharpen_image(image, level)
 
     # ------------------------------------------------------------------
     # Which crops belong to which photo cannot be recovered by slicing

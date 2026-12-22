@@ -31,15 +31,12 @@ this repo deliberately does not carry:
 | `luts/*.cube` | [runner-lut-suite](https://github.com/MFFOTO/runner-lut-suite) | the grades are their own project |
 
 Re-run `python fetch_deps.py --update` any time to pick up newer versions of both.
-Tether Room needs a crop engine that has `quality_scoring.premium_only`, `performance.fast_path` and
-`completeness_guard.edge_truncation_guard`. If yours is older, Tether Room says so at start-up and
+Tether Room needs a crop engine that has `quality_scoring.premium_only`, `performance.fast_path`,
+`completeness_guard.edge_truncation_guard` and `image_quality.premium_sharpening`. If yours is older, Tether Room says so at start-up and
 the fix is that same command.
 
-**For an NVIDIA GPU**, add the CUDA build of torch after setup:
-
-```
-.venv\Scripts\python.exe -m pip install torch --index-url https://download.pytorch.org/whl/cu124
-```
+**NVIDIA GPU:** `setup.bat` installs the CUDA build of torch (cu128) by itself and stops with
+an error if torch cannot use the card.
 
 YOLO weights are **not** in the repo — ultralytics downloads `yolov8m-pose.pt`
 by name on first run.
